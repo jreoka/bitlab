@@ -16,6 +16,10 @@ use super::metainfo::Id20;
 use super::wire::{self, Handshake};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(2200);
+/// The handshake exchange is two small messages on an already-connected
+/// socket; it does not need the full connect budget again. Capping it at
+/// 1 s keeps a dead peer's worst case at ~3.2 s instead of ~4.4 s.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1000);
 const DEFAULT_UTP_STAGGER: Duration = Duration::from_millis(100);
 const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(2200);
 const MAX_CONCURRENT_INBOUND_HANDSHAKES: usize = 64;
@@ -304,7 +308,7 @@ impl TransportManager {
         info_hash: Id20,
     ) -> Result<(PeerStream, Handshake)> {
         let hs = Handshake::new(info_hash, self.inner.peer_id);
-        let timeout = self.inner.cfg.connect_timeout;
+        let timeout = HANDSHAKE_TIMEOUT;
         let remote_hs = tokio::time::timeout(timeout, async {
             wire::write_handshake(&mut stream, &hs).await?;
             wire::read_handshake(&mut stream).await
