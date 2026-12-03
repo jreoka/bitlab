@@ -1982,6 +1982,19 @@ impl TorrentActor {
         let now = Instant::now();
         let hedge_pass = matches!(scope, DispatchScope::Set { hedge: true, .. });
 
+        // Aggregate free request slots across all peers. The per-chunk peer
+        // scan below is the hot cost of a schedule run; once every peer's
+        // pipeline is full, nothing in this pass can dispatch, so stop
+        // instead of scanning the whole window to discover that.
+        let mut free_slots: usize = self
+            .peers
+            .values()
+            .map(|p| p.target_queue.saturating_sub(p.in_flight.len()))
+            .sum();
+        if free_slots == 0 {
+            return;
+        }
+
         for &p_idx in priority {
             let in_scope = match scope {
                 DispatchScope::Set { set, .. } => set.contains(&p_idx),
@@ -2050,10 +2063,14 @@ impl TorrentActor {
                     continue;
                 };
 
+                if free_slots == 0 {
+                    return;
+                }
                 let begin = (c_idx as u32) * CHUNK_SIZE;
                 let length = meta.chunk_len(p_idx, c_idx);
                 if let Some(peer) = self.peers.get_mut(&cid) {
                     peer.in_flight.insert((p_idx as u32, begin), now);
+                    free_slots -= 1;
                     let _ = peer.write_tx.send(WireMsg::Request {
                         index: p_idx as u32,
                         begin,
