@@ -25,15 +25,30 @@ use super::wire::{
 const MAX_ACTIVE_PEERS: usize = 64;
 const MAX_CONNECT_IN_FLIGHT: usize = 64;
 const MAX_ACTIVE_PIECES: usize = 32;
+/// Byte budget behind the active-piece cap: small pieces get more slots,
+/// large pieces fewer, so in-progress buffers stay bounded (~128 MB).
+const ACTIVE_PIECES_BYTE_BUDGET: u64 = 128 * 1024 * 1024;
+const MAX_ACTIVE_PIECES_CAP: usize = 256;
 const META_PIECE_SIZE: usize = 16_384;
 const MAX_META_SIZE: usize = 16 * 1024 * 1024;
+/// ut_metadata blocks kept in flight per peer. The protocol has no reqq
+/// negotiation and peers answer from memory, so 4 was pure RTT serialization.
+const META_MAX_IN_FLIGHT_PER_PEER: usize = 16;
 const HEDGE_DELAY: Duration = Duration::from_millis(150);
 const STALE_REQUEST_TIMEOUT: Duration = Duration::from_millis(2000);
 const META_HEDGE_DELAY: Duration = Duration::from_millis(250);
+/// A metadata piece still missing after this long earns a third copy.
+const META_HEDGE2_DELAY: Duration = Duration::from_millis(750);
 const CHOKE_CHURN_AFTER: Duration = Duration::from_secs(10);
-const INITIAL_QUEUE_TARGET: usize = 64;
-const MAX_QUEUE_TARGET: usize = 256;
+const INITIAL_QUEUE_TARGET: usize = 128;
+const MAX_QUEUE_TARGET: usize = 1024;
 const FAST_TICK_INTERVAL: Duration = Duration::from_millis(200);
+/// Chunk arrivals ask for a reschedule at most this often; feasibility
+/// changes (unchoke, have, connect, seek) still schedule immediately.
+const SCHEDULE_COALESCE: Duration = Duration::from_millis(30);
+/// Writer-task keepalive cadence: a peer we have sent nothing to for this
+/// long gets a keepalive so idle connections and NAT mappings survive.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Debug, Default)]
 pub struct TorrentStats {
@@ -96,6 +111,57 @@ enum PeerEvent {
     },
 }
 
+/// Chunks of one in-progress piece, mirrored out of the actor so a stream
+/// waiting on that piece can start serving before the piece is complete
+/// and hash-verified. Only pieces a stream is actively waiting on are
+/// mirrored (see TorrentShared::publish_partial), so this stays tiny.
+struct PartialPiece {
+    data: BytesMut,
+    have: Vec<bool>,
+}
+
+impl PartialPiece {
+    fn new(piece_len: usize, num_chunks: usize) -> Self {
+        let mut data = BytesMut::with_capacity(piece_len);
+        data.resize(piece_len, 0);
+        Self {
+            data,
+            have: vec![false; num_chunks],
+        }
+    }
+
+    fn put(&mut self, chunk_idx: usize, data: &[u8]) {
+        let start = chunk_idx * CHUNK_SIZE as usize;
+        if start + data.len() <= self.data.len() {
+            self.data[start..start + data.len()].copy_from_slice(data);
+            if let Some(h) = self.have.get_mut(chunk_idx) {
+                *h = true;
+            }
+        }
+    }
+
+    /// Bytes of contiguous chunk coverage starting at `offset` (0 when the
+    /// chunk holding `offset` has not arrived yet).
+    fn contiguous_from(&self, offset: usize) -> usize {
+        let piece_len = self.data.len();
+        let mut idx = offset / CHUNK_SIZE as usize;
+        if self.have.get(idx).copied() != Some(true) {
+            return 0;
+        }
+        let mut end = ((idx + 1) * CHUNK_SIZE as usize).min(piece_len);
+        idx += 1;
+        while self.have.get(idx).copied() == Some(true) {
+            end = ((idx + 1) * CHUNK_SIZE as usize).min(piece_len);
+            idx += 1;
+        }
+        end.saturating_sub(offset)
+    }
+
+    fn slice(&self, offset: usize, len: usize) -> Bytes {
+        Bytes::copy_from_slice(&self.data[offset..offset + len])
+    }
+}
+
 struct TorrentShared {
     info_hash: Id20,
     save_dir: PathBuf,
@@ -106,9 +172,66 @@ struct TorrentShared {
     stats: RwLock<TorrentStats>,
     cursor_piece: AtomicUsize,
     wait_pieces: Mutex<HashMap<usize, usize>>,
+    partial_pieces: Mutex<HashMap<usize, PartialPiece>>,
+    partial_notify: Notify,
     active_readers: AtomicUsize,
     work_notify: Notify,
     shutdown_tx: watch::Sender<bool>,
+}
+
+impl TorrentShared {
+    /// Mirror one arrived chunk of a waited-on piece for provisional
+    /// streaming. Callers gate on wait_pieces, so unmirrored pieces cost
+    /// nothing here.
+    fn publish_partial(&self, piece: usize, piece_len: usize, num_chunks: usize, chunk_idx: usize, data: &Bytes) {
+        {
+            let mut map = self.partial_pieces.lock().unwrap();
+            let pp = map
+                .entry(piece)
+                .or_insert_with(|| PartialPiece::new(piece_len, num_chunks));
+            pp.put(chunk_idx, data);
+        }
+        self.partial_notify.notify_waiters();
+    }
+
+    fn drop_partial(&self, piece: usize) {
+        if self.partial_pieces.lock().unwrap().remove(&piece).is_some() {
+            self.partial_notify.notify_waiters();
+        }
+    }
+
+    fn clear_partials(&self) {
+        let mut map = self.partial_pieces.lock().unwrap();
+        if !map.is_empty() {
+            map.clear();
+            drop(map);
+            self.partial_notify.notify_waiters();
+        }
+    }
+
+    /// A provisionally servable slice of an in-progress piece: the full
+    /// request when coverage allows, else a chunk-aligned prefix of it —
+    /// never a sliver smaller than one chunk unless it completes the
+    /// request. Bytes served this way are NOT yet hash-verified; if the
+    /// piece later fails verification the partial is dropped and the piece
+    /// re-fetched, but bytes already handed to the player are not recalled
+    /// (a media decoder rides over a bad patch far better than over a
+    /// multi-second stall).
+    fn partial_slice(&self, piece: usize, offset: usize, len: usize) -> Option<Bytes> {
+        let map = self.partial_pieces.lock().unwrap();
+        let pp = map.get(&piece)?;
+        let avail = pp.contiguous_from(offset);
+        if avail == 0 {
+            return None;
+        }
+        if avail >= len {
+            return Some(pp.slice(offset, len));
+        }
+        if avail >= CHUNK_SIZE as usize {
+            return Some(pp.slice(offset, avail));
+        }
+        None
+    }
 }
 
 pub struct TorrentHandle {
@@ -164,6 +287,8 @@ impl TorrentHandle {
             }),
             cursor_piece: AtomicUsize::new(0),
             wait_pieces: Mutex::new(HashMap::new()),
+            partial_pieces: Mutex::new(HashMap::new()),
+            partial_notify: Notify::new(),
             active_readers: AtomicUsize::new(0),
             work_notify: Notify::new(),
             shutdown_tx,
@@ -420,26 +545,15 @@ impl futures::Stream for BtByteStream {
             self.shared.cursor_piece.store(piece, Ordering::Relaxed);
             self.shared.work_notify.notify_one();
 
-            self.pos += take as u64;
-            self.remaining -= take as u64;
-
+            // Do not pre-advance pos/remaining by `take`: the fetch may
+            // return a shorter provisional slice of an in-progress piece,
+            // and the Ready arm below advances by what actually arrived.
+            let shared = self.shared.clone();
             let mut cancel = self.cancel_rx.clone();
             self.state = StreamState::Fetching(Box::pin(async move {
                 let _wg = _wait_guard;
-                if !storage.wait_piece(piece, &mut cancel).await {
-                    return (
-                        storage,
-                        Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "torrent stopped while waiting for piece",
-                        )),
-                    );
-                }
-                let res = storage
-                    .read_piece_slice(piece, piece_off, take)
-                    .await
-                    .map(Some)
-                    .map_err(io::Error::other);
+                let res = fetch_piece_slice(&shared, &storage, piece, piece_off, take, &mut cancel)
+                    .await;
                 (storage, res)
             }));
         }
@@ -451,7 +565,12 @@ impl futures::Stream for BtByteStream {
                     self.storage = Some(storage);
                     self.state = StreamState::Idle;
                     match res {
-                        Ok(Some(b)) => return Poll::Ready(Some(Ok(b))),
+                        Ok(Some(b)) => {
+                            let n = b.len() as u64;
+                            self.pos += n;
+                            self.remaining -= n;
+                            return Poll::Ready(Some(Ok(b)));
+                        }
                         Ok(None) => return Poll::Ready(None),
                         Err(e) => return Poll::Ready(Some(Err(e))),
                     }
@@ -459,6 +578,53 @@ impl futures::Stream for BtByteStream {
             }
         }
         Poll::Pending
+    }
+}
+
+/// Serve one slice of a piece for a waiting stream. Verified data always
+/// wins; while the piece is still downloading, serve whatever contiguous
+/// chunks of it have already arrived (TorrentShared::partial_slice) so the
+/// player starts after the first chunks instead of after the whole piece
+/// plus its SHA-1. Falls back to waiting for verification when no chunk
+/// coverage exists yet.
+async fn fetch_piece_slice(
+    shared: &Arc<TorrentShared>,
+    storage: &Arc<TorrentStorage>,
+    piece: usize,
+    offset: usize,
+    len: usize,
+    cancel: &mut watch::Receiver<bool>,
+) -> io::Result<Option<Bytes>> {
+    let mut wait_cancel = cancel.clone();
+    loop {
+        if storage.have_piece(piece) {
+            return storage
+                .read_piece_slice(piece, offset, len)
+                .await
+                .map(Some)
+                .map_err(io::Error::other);
+        }
+        if let Some(b) = shared.partial_slice(piece, offset, len) {
+            return Ok(Some(b));
+        }
+        if *cancel.borrow() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "torrent stopped while waiting for piece",
+            ));
+        }
+        tokio::select! {
+            ok = storage.wait_piece(piece, &mut wait_cancel) => {
+                if !ok {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "torrent stopped while waiting for piece",
+                    ));
+                }
+            }
+            _ = shared.partial_notify.notified() => {}
+            _ = cancel.changed() => {}
+        }
     }
 }
 
@@ -580,6 +746,8 @@ struct TorrentActor {
     verify_rx: mpsc::UnboundedReceiver<(usize, Result<Bytes>)>,
     trackers: Vec<String>,
     tracker_seeders: u32,
+    schedule_dirty: bool,
+    last_schedule: Instant,
     next_conn_id: u64,
     peers: HashMap<u64, PeerConn>,
     known_peers: HashSet<SocketAddr>,
@@ -651,6 +819,8 @@ impl TorrentActor {
             verify_rx,
             trackers: tracks,
             tracker_seeders: 0,
+            schedule_dirty: false,
+            last_schedule: Instant::now(),
             next_conn_id: 1,
             peers: HashMap::new(),
             known_peers,
@@ -767,6 +937,7 @@ impl TorrentActor {
                         self.drop_peer(id);
                     }
                     self.active_pieces.clear();
+                    self.shared.clear_partials();
                     self.send_tracker_event(TrackerEvent::Stopped);
                     self.discovery_started = false;
                     self.last_rate_tick = Instant::now();
@@ -1040,10 +1211,27 @@ impl TorrentActor {
         match msg {
             WireMsg::KeepAlive | WireMsg::NotInterested => {}
             WireMsg::Choke => {
+                // Release everything this peer was fetching for us: a
+                // choked peer will not answer, and leaving its requests
+                // marked in-flight elsewhere blocks re-request until the
+                // 2 s stale sweep. Late blocks are still accepted by
+                // handle_piece_chunk, so nothing is wasted if the peer had
+                // one queued anyway.
+                let mut released: Vec<(u32, u32)> = Vec::new();
                 if let Some(p) = self.peers.get_mut(&conn_id) {
                     p.peer_choking = true;
                     p.choked_since = Instant::now();
+                    released = p.in_flight.drain().map(|(k, _)| k).collect();
                 }
+                for (piece, begin) in released {
+                    let c_idx = (begin / CHUNK_SIZE) as usize;
+                    if let Some(pb) = self.active_pieces.get_mut(&(piece as usize)) {
+                        if let Some(list) = pb.chunk_inflight.get_mut(c_idx) {
+                            list.retain(|(id, _)| *id != conn_id);
+                        }
+                    }
+                }
+                self.schedule_pieces();
             }
             WireMsg::Unchoke => {
                 if let Some(p) = self.peers.get_mut(&conn_id) {
@@ -1372,6 +1560,12 @@ impl TorrentActor {
             return;
         }
 
+        let piece_waited = self
+            .shared
+            .wait_pieces
+            .lock()
+            .unwrap()
+            .contains_key(&p_idx);
         let got_len = data.len() as u64;
         self.total_session_downloaded
             .fetch_add(got_len, Ordering::Relaxed);
@@ -1384,6 +1578,17 @@ impl TorrentActor {
         let mut cancel_peers: Vec<u64> = Vec::new();
         if let Some(pb) = self.active_pieces.get_mut(&p_idx) {
             if c_idx < pb.chunks.len() && pb.chunks[c_idx].is_none() {
+                if piece_waited {
+                    // Mirror the chunk before it moves into the buffer so a
+                    // stream waiting on this piece can serve it at once.
+                    self.shared.publish_partial(
+                        p_idx,
+                        pb.piece_len,
+                        pb.chunks.len(),
+                        c_idx,
+                        &data,
+                    );
+                }
                 pb.chunks[c_idx] = Some(data);
                 if let Some(list) = pb.chunk_inflight.get_mut(c_idx) {
                     for &(cid, _) in list.iter() {
@@ -1425,11 +1630,15 @@ impl TorrentActor {
             });
         }
 
-        self.schedule_pieces();
+        self.schedule_pieces_deferred();
     }
 
     fn handle_verified_piece(&mut self, piece: usize, res: Result<Bytes>) {
         self.active_pieces.remove(&piece);
+        // Verified data supersedes the provisional mirror on success; on a
+        // hash failure the mirrored bytes are known-bad and must go so no
+        // later stream is served from them.
+        self.shared.drop_partial(piece);
         match res {
             Ok(bytes) => {
                 if let Some(st) = self.shared.storage.read().unwrap().clone() {
@@ -1456,7 +1665,40 @@ impl TorrentActor {
         if self.shared.meta_slot.read().unwrap().is_none() {
             self.schedule_metadata();
         } else {
+            self.backfill_partials();
             self.schedule_pieces();
+        }
+    }
+
+    /// A stream that starts waiting on a piece that is already half
+    /// downloaded missed the per-chunk mirroring in handle_piece_chunk;
+    /// copy whatever chunks the buffer already holds into the partial
+    /// registry so the stream can serve them immediately.
+    fn backfill_partials(&mut self) {
+        let waited: Vec<usize> = self
+            .shared
+            .wait_pieces
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect();
+        for piece in waited {
+            let Some(pb) = self.active_pieces.get(&piece) else {
+                continue;
+            };
+            let piece_len = pb.piece_len;
+            let num_chunks = pb.chunks.len();
+            let present: Vec<(usize, Bytes)> = pb
+                .chunks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.clone().map(|b| (i, b)))
+                .collect();
+            for (c_idx, data) in present {
+                self.shared
+                    .publish_partial(piece, piece_len, num_chunks, c_idx, &data);
+            }
         }
     }
 
@@ -1468,7 +1710,9 @@ impl TorrentActor {
         let peer_ids: Vec<u64> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.ut_metadata_id.is_some() && p.meta_in_flight.len() < 4)
+            .filter(|(_, p)| {
+                p.ut_metadata_id.is_some() && p.meta_in_flight.len() < META_MAX_IN_FLIGHT_PER_PEER
+            })
             .map(|(id, _)| *id)
             .collect();
         if peer_ids.is_empty() {
@@ -1481,12 +1725,35 @@ impl TorrentActor {
                 continue;
             }
             let inflight = &mut asm.inflight[mp];
-            let can_hedge = inflight.is_empty()
-                || (inflight.len() < 2
-                    && inflight
+            // Copy tiers: a second request after META_HEDGE_DELAY, a third
+            // after META_HEDGE2_DELAY — metadata is on the critical path of
+            // every first play, so a piece stuck behind one slow peer is
+            // worth duplicating aggressively.
+            let max_copies = match inflight.len() {
+                0 => 1,
+                1 => {
+                    if inflight
                         .iter()
-                        .all(|(_, sent)| now.duration_since(*sent) >= META_HEDGE_DELAY));
-            if !can_hedge {
+                        .all(|(_, sent)| now.duration_since(*sent) >= META_HEDGE_DELAY)
+                    {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                2 => {
+                    if inflight
+                        .iter()
+                        .all(|(_, sent)| now.duration_since(*sent) >= META_HEDGE2_DELAY)
+                    {
+                        3
+                    } else {
+                        2
+                    }
+                }
+                n => n,
+            };
+            if inflight.len() >= max_copies {
                 continue;
             }
             let mut assigned = false;
@@ -1498,7 +1765,7 @@ impl TorrentActor {
                 let Some(peer) = self.peers.get_mut(&cid) else {
                     continue;
                 };
-                if peer.meta_in_flight.len() >= 4 {
+                if peer.meta_in_flight.len() >= META_MAX_IN_FLIGHT_PER_PEER {
                     continue;
                 }
                 let Some(remote_id) = peer.ut_metadata_id else {
@@ -1520,6 +1787,7 @@ impl TorrentActor {
     }
 
     fn cancel_piece_inflight(&mut self, meta: &TorrentMeta, p_idx: usize, pb: PieceBuf) {
+        self.shared.drop_partial(p_idx);
         for (c_idx, list) in pb.chunk_inflight.into_iter().enumerate() {
             if pb.chunks[c_idx].is_some() || list.is_empty() {
                 continue;
@@ -1573,7 +1841,7 @@ impl TorrentActor {
         if self.active_pieces.contains_key(&p_idx) {
             return true;
         }
-        if self.active_pieces.len() < MAX_ACTIVE_PIECES {
+        if self.active_pieces.len() < active_piece_cap(meta) {
             self.active_pieces.insert(p_idx, PieceBuf::new(meta, p_idx));
             return true;
         }
@@ -1604,7 +1872,21 @@ impl TorrentActor {
         false
     }
 
+    /// Chunk arrivals funnel here instead of schedule_pieces: during a
+    /// fast download a full reschedule per 16 KB chunk saturates the actor
+    /// thread, so bursts coalesce into at most one run per
+    /// SCHEDULE_COALESCE. Feasibility changes keep calling schedule_pieces
+    /// (or schedule_all) directly and are never delayed.
+    fn schedule_pieces_deferred(&mut self) {
+        self.schedule_dirty = true;
+        if self.last_schedule.elapsed() >= SCHEDULE_COALESCE {
+            self.schedule_pieces();
+        }
+    }
+
     fn schedule_pieces(&mut self) {
+        self.schedule_dirty = false;
+        self.last_schedule = Instant::now();
         if self.paused {
             return;
         }
@@ -1855,7 +2137,7 @@ impl TorrentActor {
             } else {
                 peer.ewma_bps = (peer.ewma_bps * 3 + pbps) / 4;
             }
-            let adaptive = (((peer.ewma_bps as f64) * 0.6) / (CHUNK_SIZE as f64)).round() as usize;
+            let adaptive = ((peer.ewma_bps as f64) / (CHUNK_SIZE as f64)).round() as usize;
             let min_q = INITIAL_QUEUE_TARGET.min(peer.peer_reqq);
             peer.target_queue = adaptive.clamp(min_q, peer.peer_reqq);
 
@@ -1913,7 +2195,17 @@ impl TorrentActor {
                 last.elapsed() >= self.tracker_interval
             };
             if reannounce_due {
-                self.start_discovery(true);
+                // Trackers re-announce on the normal cadence, but while the
+                // pool is thin a fresh DHT lookup is also due every ~60 s:
+                // the single lookup at torrent start may have run against a
+                // cold routing table, and without this the swarm can stay
+                // starved for the whole session.
+                let dht_due = need_more_peers
+                    && self
+                        .last_dht_lookup
+                        .map(|t| t.elapsed() >= Duration::from_secs(60))
+                        .unwrap_or(true);
+                self.start_discovery(!dht_due);
             }
         }
     }
@@ -2053,6 +2345,15 @@ impl TorrentActor {
     }
 }
 
+/// How many pieces may be in progress at once. The floor keeps large-piece
+/// torrents exactly as before; small-piece torrents get more slots so the
+/// streaming window (which can ask for 256 pieces of 256 KB) is not
+/// throttled through 32 slots, bounded by a byte budget instead.
+fn active_piece_cap(meta: &TorrentMeta) -> usize {
+    let by_bytes = ACTIVE_PIECES_BYTE_BUDGET / meta.piece_length.max(1);
+    (by_bytes as usize).clamp(MAX_ACTIVE_PIECES, MAX_ACTIVE_PIECES_CAP)
+}
+
 fn spawn_peer_io(
     conn_id: u64,
     stream: PeerStream,
@@ -2075,9 +2376,22 @@ fn spawn_peer_io(
         let mut scratch = BytesMut::with_capacity(4096);
         let mut batch = Vec::with_capacity(32);
         let mut shut = shut_w;
+        let mut last_write = Instant::now();
+        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let first = tokio::select! {
                 _ = shut.changed() => break,
+                _ = keepalive.tick() => {
+                    // Nothing queued: if the socket has been idle for a
+                    // full interval, send a keepalive so the peer (and any
+                    // NAT mapping) does not silently drop us while we wait
+                    // out a choke.
+                    if last_write.elapsed() < KEEPALIVE_INTERVAL {
+                        continue;
+                    }
+                    WireMsg::KeepAlive
+                }
                 m = write_rx.recv() => match m {
                     Some(m) => m,
                     None => break,
@@ -2097,6 +2411,7 @@ fn spawn_peer_io(
             {
                 break;
             }
+            last_write = Instant::now();
         }
     });
 
@@ -2357,6 +2672,18 @@ mod tests {
         }
         assert_eq!(received, f1);
         if let Some(st) = leecher.storage_for_seed() {
+            // The stream may finish on provisionally served chunks while
+            // the last pieces are still being hash-verified by the actor;
+            // the disk file only exists once verification lands, so wait
+            // for the selected file's pieces to be fully verified first.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while (st.completed_selected_bytes() as usize) < f1.len() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for streamed pieces to verify"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             st.flush_pending().await;
         }
         assert!(leech_dir.join("pack/ep1.bin").exists());
@@ -2373,7 +2700,9 @@ mod tests {
             std::env::temp_dir().join(format!("bitlab_sched_test_{}", rand::random::<u32>()));
         let _ = std::fs::create_dir_all(&base);
 
-        let piece_len = 32 * 1024usize;
+        // 4 MB pieces put active_piece_cap at its floor (32) so the
+        // eviction path below is exercised exactly as before.
+        let piece_len = 4 * 1024 * 1024usize;
         let num_pieces = 40usize;
         let mut bw = BWriter::with_capacity(2048);
         bw.start_dict();
@@ -2437,6 +2766,8 @@ mod tests {
             stats: RwLock::new(TorrentStats::default()),
             cursor_piece: AtomicUsize::new(0),
             wait_pieces: Mutex::new(HashMap::new()),
+            partial_pieces: Mutex::new(HashMap::new()),
+            partial_notify: Notify::new(),
             active_readers: AtomicUsize::new(0),
             work_notify: Notify::new(),
             shutdown_tx: shut_tx,
@@ -2481,17 +2812,20 @@ mod tests {
                 .insert((p as u32, 0), stale_ts);
         }
 
-        // Seed piece 0 with 1 slow/stalled chunk on peer 1, chunk 1 already received, while peer 2
-        // has only 2 request slots (target_queue = 2).
+        // Seed piece 0 with 1 slow/stalled chunk on peer 1 and every other
+        // chunk already received, while peer 2 has only 2 request slots
+        // (target_queue = 2).
         let mut p0 = PieceBuf::new(&meta, 0);
         p0.chunk_inflight[0].push((1, stale_ts));
-        p0.chunks[1] = Some(Bytes::from(vec![0u8; 16_384]));
+        for c in 1..p0.chunks.len() {
+            p0.chunks[c] = Some(Bytes::from(vec![0u8; 16_384]));
+        }
         // Make room cleanly via eviction: insert after removing one or test eviction of piece 36->0.
         actor.schedule_pieces();
 
         // Out-of-priority piece from 5..37 must have been evicted & cancelled, and cursor piece 0 inserted & requested!
         assert!(actor.active_pieces.contains_key(&0));
-        assert!(actor.active_pieces.len() <= MAX_ACTIVE_PIECES);
+        assert!(actor.active_pieces.len() <= active_piece_cap(&meta));
 
         let mut msgs1 = Vec::new();
         while let Ok(m) = wrx1.try_recv() {
