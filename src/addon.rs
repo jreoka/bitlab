@@ -449,7 +449,13 @@ async fn handle_play_inner(
     }
     let paths: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
     let sizes: Vec<i64> = files.iter().map(|f| f.len as i64).collect();
-    app.engine.record_media(&handle).await;
+    // Library bookkeeping (a store write) — spawn it so it never sits
+    // between the player and its first byte.
+    {
+        let eng = app.engine.clone();
+        let h = handle.clone();
+        tokio::spawn(async move { eng.record_media(&h).await });
+    }
     // titles for movie already extracted cleanly from raw query parameters
     let idx_res = if !titles.is_empty() && ep_wanted == 0 {
         crate::relevance::choose_file_for_title(&paths, &sizes, want_idx, &titles)
