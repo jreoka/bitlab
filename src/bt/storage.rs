@@ -96,6 +96,13 @@ pub struct TorrentStorage {
     piece_notify: Notify,
     flush_tx: mpsc::UnboundedSender<FlushCmd>,
     dirty_since_save: AtomicBool,
+    /// Pieces whose WritePiece is still queued/in progress on the flush
+    /// thread. Lets a disk read flush-wait only when its own piece is
+    /// actually pending instead of draining the whole write queue.
+    pending_writes: Mutex<HashMap<usize, u32>>,
+    /// Shared read handles (positional read_at, safe to share) so a disk
+    /// read does not pay a File::open per slice.
+    read_files: Arc<Mutex<HashMap<usize, Arc<File>>>>,
 }
 
 impl TorrentStorage {
@@ -121,6 +128,8 @@ impl TorrentStorage {
             piece_notify: Notify::new(),
             flush_tx,
             dirty_since_save: AtomicBool::new(false),
+            pending_writes: Mutex::new(HashMap::new()),
+            read_files: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let weak = Arc::downgrade(&storage);
@@ -214,6 +223,7 @@ impl TorrentStorage {
         }
         self.dirty_since_save.store(true, Ordering::Relaxed);
         self.piece_notify.notify_waiters();
+        *self.pending_writes.lock().unwrap().entry(piece).or_insert(0) += 1;
         let _ = self.flush_tx.send(FlushCmd::WritePiece { piece, data });
     }
 
@@ -252,17 +262,37 @@ impl TorrentStorage {
             }
         }
 
-        // Flush pending disk writes before reading evicted range from disk so disk matches `have`.
-        self.flush_pending().await;
+        // Flush pending disk writes before reading an evicted range from disk
+        // so disk matches `have` — but only when this piece's own write is
+        // still queued; otherwise the read would stall behind unrelated
+        // megabytes of queued writes for no reason.
+        if self.write_pending(piece) {
+            self.flush_pending().await;
+        }
 
         let meta = self.meta.clone();
         let save_dir = self.save_dir.clone();
         let selected: HashSet<usize> = self.selected_files.lock().unwrap().clone();
+        let read_files = self.read_files.clone();
         tokio::task::spawn_blocking(move || {
-            read_piece_slice_from_disk(&save_dir, &meta, &selected, piece, offset, len)
+            read_piece_slice_from_disk(&save_dir, &meta, &selected, &read_files, piece, offset, len)
         })
         .await
         .context("disk read task panicked")?
+    }
+
+    fn write_pending(&self, piece: usize) -> bool {
+        self.pending_writes.lock().unwrap().contains_key(&piece)
+    }
+
+    fn note_write_done(&self, piece: usize) {
+        let mut pw = self.pending_writes.lock().unwrap();
+        if let Some(c) = pw.get_mut(&piece) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                pw.remove(&piece);
+            }
+        }
     }
 
     pub fn save_fastresume_now(&self) {
@@ -306,6 +336,7 @@ fn disk_flush_worker(weak: std::sync::Weak<TorrentStorage>, mut rx: mpsc::Unboun
                 } else {
                     writes_since_save += 1;
                 }
+                st.note_write_done(piece);
                 if writes_since_save >= 16 || last_save.elapsed() >= Duration::from_secs(1) {
                     persist_have_bitmap(&st);
                     writes_since_save = 0;
@@ -426,6 +457,7 @@ fn read_piece_slice_from_disk(
     save_dir: &Path,
     meta: &TorrentMeta,
     selected: &HashSet<usize>,
+    read_files: &Mutex<HashMap<usize, Arc<File>>>,
     piece: usize,
     offset: usize,
     len: usize,
@@ -448,8 +480,20 @@ fn read_piece_slice_from_disk(
         }
         let file_pos = sl.file_offset + (ov_start - sl_start) as u64;
         let dst = &mut out[ov_start - offset..ov_end - offset];
-        let path = save_dir.join(&entry.relative_filename);
-        let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let file = {
+            let mut cache = read_files.lock().unwrap();
+            match cache.get(&sl.file_idx) {
+                Some(f) => f.clone(),
+                None => {
+                    let path = save_dir.join(&entry.relative_filename);
+                    let f = Arc::new(
+                        File::open(&path).with_context(|| format!("open {}", path.display()))?,
+                    );
+                    cache.insert(sl.file_idx, f.clone());
+                    f
+                }
+            }
+        };
         read_exact_at(&file, file_pos, dst)?;
     }
 
