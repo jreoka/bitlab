@@ -430,6 +430,10 @@ async fn handle_play_inner(
     if !app.valid_play_token(&tk, &exp, &k.id, &ih, season_wanted, ep_wanted) {
         return crate::server::http_error(403, "play link expired or not issued for this key — reopen the stream list");
     }
+    // Stream-first: immediately pause any background/idle torrents BEFORE peer dialing/metadata fetch
+    // so the newly clicked stream gets 100% of available bandwidth and sockets from millisecond 0.
+    app.engine.pause_others(&ih).await;
+
     let extra: Vec<String> = app.hints.get(&ih).unwrap_or_default();
     let torrent_urls: Vec<String> = app.torrent_hints.get(&ih).unwrap_or_default();
     // Click-triggered only: announces + dials peers while racing `.torrent` URLs and `ut_metadata`.
@@ -449,7 +453,13 @@ async fn handle_play_inner(
     }
     let paths: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
     let sizes: Vec<i64> = files.iter().map(|f| f.len as i64).collect();
-    app.engine.record_media(&handle).await;
+    {
+        let eng = app.engine.clone();
+        let h = handle.clone();
+        tokio::spawn(async move {
+            eng.record_media(&h).await;
+        });
+    }
     // titles for movie already extracted cleanly from raw query parameters
     let idx_res = if !titles.is_empty() && ep_wanted == 0 {
         crate::relevance::choose_file_for_title(&paths, &sizes, want_idx, &titles)
@@ -507,8 +517,7 @@ async fn handle_play_inner(
     let app2 = app.clone();
     let ih2 = ih.clone();
 
-    // Stream-first: immediately pause any background/idle torrents
-    app.engine.pause_others(&ih).await;
+    // Other torrents were already paused before `ensure_play`.
 
     // Zero-copy streaming range directly from RAM piece cache (with sparse disk fallback)
     let raw_stream = match handle.open_stream(idx, start as u64, content_len as u64) {
@@ -544,18 +553,24 @@ async fn handle_play_inner(
     let watch_title_tr = truncate(&watch_title, 200);
     let watch_rel_tr = truncate(if !hint.is_empty() { &hint } else { fname }, 200);
     let watch_qual_tr = truncate(&watch_quality, 32);
-    app.store.record_watch_start(crate::store::WatchRecordInput {
-        key_id: k.id.clone(),
-        imdb_id: imdb_id.clone(),
-        media_type: media_type.clone(),
-        title: watch_title_tr.clone(),
-        year: watch_year,
-        season: season_wanted,
-        episode: ep_wanted,
-        infohash: ih.clone(),
-        release_name: watch_rel_tr.clone(),
-        quality: watch_qual_tr.clone(),
-    });
+    {
+        let store = app.store.clone();
+        let rec = crate::store::WatchRecordInput {
+            key_id: k.id.clone(),
+            imdb_id: imdb_id.clone(),
+            media_type: media_type.clone(),
+            title: watch_title_tr.clone(),
+            year: watch_year,
+            season: season_wanted,
+            episode: ep_wanted,
+            infohash: ih.clone(),
+            release_name: watch_rel_tr.clone(),
+            quality: watch_qual_tr.clone(),
+        };
+        tokio::spawn(async move {
+            store.record_watch_start(rec);
+        });
+    }
 
     // Wrap to count bytes and touch activity
     let now_unix = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);

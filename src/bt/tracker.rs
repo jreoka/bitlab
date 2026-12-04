@@ -415,7 +415,7 @@ impl TrackerClient {
         pkt[80..84].copy_from_slice(&(req.event as u32).to_be_bytes());
         pkt[84..88].copy_from_slice(&0u32.to_be_bytes()); // IPv4/default
         pkt[88..92].copy_from_slice(&req.key.to_be_bytes());
-        pkt[92..96].copy_from_slice(&(-1i32).to_be_bytes()); // num_want
+        pkt[92..96].copy_from_slice(&200i32.to_be_bytes()); // num_want
         pkt[96..98].copy_from_slice(&req.port.to_be_bytes());
 
         let data = self.inner.udp_rpc(addr, tx_id, &pkt, retries).await?;
@@ -457,7 +457,7 @@ impl TrackerClient {
         let ih_enc = pct_encode_bytes(&req.info_hash.0);
         let pid_enc = pct_encode_bytes(&req.peer_id);
         let mut full = format!(
-            "{url}{sep}info_hash={ih_enc}&peer_id={pid_enc}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant=100",
+            "{url}{sep}info_hash={ih_enc}&peer_id={pid_enc}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant=200",
             req.port, req.uploaded, req.downloaded, req.left
         );
         if let Some(ev) = req.event.as_str() {

@@ -18,7 +18,7 @@ use super::wire;
 
 const K_BUCKET_SIZE: usize = 16;
 const ALPHA: usize = 16;
-const MAX_LOOKUP_QUERIES: usize = 64;
+const MAX_LOOKUP_QUERIES: usize = 96;
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_millis(500);
 const DEFAULT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const TOKEN_ROTATE_INTERVAL: Duration = Duration::from_secs(300);

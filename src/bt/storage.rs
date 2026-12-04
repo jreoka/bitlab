@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
@@ -40,7 +40,7 @@ impl RamCache {
         None
     }
 
-    fn insert(&mut self, piece: usize, data: Bytes, budget: usize, cursor_piece: usize) {
+    fn insert(&mut self, piece: usize, data: Bytes, budget: usize, cursor_piece: usize, protect_pieces: usize) {
         self.seq = self.seq.wrapping_add(1);
         let s = self.seq;
         if let Some((old, touched)) = self.pieces.get_mut(&piece) {
@@ -55,7 +55,7 @@ impl RamCache {
 
         while self.total_bytes > budget && self.pieces.len() > 2 {
             // Protect pieces inside active forward playback window first.
-            let protect_end = cursor_piece.saturating_add(32);
+            let protect_end = cursor_piece.saturating_add(protect_pieces.max(32));
             let evict_key = self
                 .pieces
                 .iter()
@@ -95,6 +95,7 @@ pub struct TorrentStorage {
     ram: Mutex<RamCache>,
     piece_notify: Notify,
     flush_tx: mpsc::UnboundedSender<FlushCmd>,
+    pending_writes: AtomicUsize,
     dirty_since_save: AtomicBool,
 }
 
@@ -120,6 +121,7 @@ impl TorrentStorage {
             ram: Mutex::new(RamCache::new()),
             piece_notify: Notify::new(),
             flush_tx,
+            pending_writes: AtomicUsize::new(0),
             dirty_since_save: AtomicBool::new(false),
         });
 
@@ -202,9 +204,11 @@ impl TorrentStorage {
 
     pub fn mark_verified_and_flush(&self, piece: usize, data: Bytes, cursor_piece: usize) {
         let budget = self.ram_budget();
+        let ra = self.readahead.load(Ordering::Relaxed).max(8 << 20) as u64;
+        let protect_pieces = (ra / self.meta.piece_length.max(1)).clamp(32, 256) as usize;
         {
             let mut ram = self.ram.lock().unwrap();
-            ram.insert(piece, data.clone(), budget, cursor_piece);
+            ram.insert(piece, data.clone(), budget, cursor_piece, protect_pieces);
         }
         {
             let mut h = self.have.lock().unwrap();
@@ -214,7 +218,30 @@ impl TorrentStorage {
         }
         self.dirty_since_save.store(true, Ordering::Relaxed);
         self.piece_notify.notify_waiters();
-        let _ = self.flush_tx.send(FlushCmd::WritePiece { piece, data });
+        self.pending_writes.fetch_add(1, Ordering::Release);
+        if self.flush_tx.send(FlushCmd::WritePiece { piece, data }).is_err() {
+            self.pending_writes.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Synchronous zero-copy fast path for verified pieces already hot in RAM.
+    pub fn try_read_ram_slice(&self, piece: usize, offset: usize, len: usize) -> Option<Bytes> {
+        if len == 0 {
+            return Some(Bytes::new());
+        }
+        let plen = self.meta.piece_len(piece) as usize;
+        if offset.saturating_add(len) > plen {
+            return None;
+        }
+        if !self.have_piece(piece) {
+            return None;
+        }
+        let full = self.ram.lock().unwrap().get(piece)?;
+        if offset + len <= full.len() {
+            Some(full.slice(offset..offset + len))
+        } else {
+            None
+        }
     }
 
     pub async fn wait_piece(&self, piece: usize, cancel: &mut watch::Receiver<bool>) -> bool {
@@ -252,8 +279,10 @@ impl TorrentStorage {
             }
         }
 
-        // Flush pending disk writes before reading evicted range from disk so disk matches `have`.
-        self.flush_pending().await;
+        // Flush pending disk writes only when writes are actually queued in the background worker.
+        if self.pending_writes.load(Ordering::Acquire) > 0 {
+            self.flush_pending().await;
+        }
 
         let meta = self.meta.clone();
         let save_dir = self.save_dir.clone();
@@ -306,6 +335,7 @@ fn disk_flush_worker(weak: std::sync::Weak<TorrentStorage>, mut rx: mpsc::Unboun
                 } else {
                     writes_since_save += 1;
                 }
+                st.pending_writes.fetch_sub(1, Ordering::AcqRel);
                 if writes_since_save >= 16 || last_save.elapsed() >= Duration::from_secs(1) {
                     persist_have_bitmap(&st);
                     writes_since_save = 0;

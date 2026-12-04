@@ -15,9 +15,9 @@ use tokio_util::sync::CancellationToken;
 use super::metainfo::Id20;
 use super::wire::{self, Handshake};
 
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(2200);
-const DEFAULT_UTP_STAGGER: Duration = Duration::from_millis(100);
-const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(2200);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+const DEFAULT_UTP_STAGGER: Duration = Duration::from_millis(75);
+const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_CONCURRENT_INBOUND_HANDSHAKES: usize = 64;
 
 pub enum PeerStream {
@@ -29,6 +29,9 @@ impl PeerStream {
     pub fn set_nodelay(&self) {
         if let PeerStream::Tcp(s) = self {
             let _ = s.set_nodelay(true);
+            let sock = socket2::SockRef::from(s);
+            let _ = sock.set_recv_buffer_size(512 * 1024);
+            let _ = sock.set_send_buffer_size(256 * 1024);
         }
     }
 

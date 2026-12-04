@@ -189,6 +189,9 @@ impl BtSession {
         }
 
         if let Some(existing) = self.torrents.read().unwrap().get(&meta.info_hash).cloned() {
+            if !meta.trackers.is_empty() {
+                existing.add_trackers(meta.trackers);
+            }
             existing.inject_meta_bytes(meta.info_bytes);
             if !paused {
                 existing.unpause();

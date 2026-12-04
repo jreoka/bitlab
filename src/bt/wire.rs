@@ -210,7 +210,7 @@ impl<R: AsyncRead + Unpin> PeerReader<R> {
     pub fn new(inner: R) -> Self {
         Self {
             inner,
-            buf: BytesMut::with_capacity(64 * 1024),
+            buf: BytesMut::with_capacity(256 * 1024),
         }
     }
 
@@ -234,8 +234,8 @@ impl<R: AsyncRead + Unpin> PeerReader<R> {
                 if self.buf.capacity() < need {
                     self.buf.reserve(need);
                 }
-            } else if self.buf.capacity() < 16_384 {
-                self.buf.reserve(16_384);
+            } else if self.buf.capacity() < 64 * 1024 {
+                self.buf.reserve(64 * 1024);
             }
             let n = self.inner.read_buf(&mut self.buf).await?;
             if n == 0 {
