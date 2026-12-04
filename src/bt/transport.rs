@@ -32,9 +32,14 @@ impl RawPeerStream {
     fn set_nodelay(&self) {
         if let RawPeerStream::Tcp(s) = self {
             let _ = s.set_nodelay(true);
-            let sock = socket2::SockRef::from(s);
-            let _ = sock.set_recv_buffer_size(512 * 1024);
-            let _ = sock.set_send_buffer_size(256 * 1024);
+            // On Linux, explicitly setting SO_RCVBUF/SO_SNDBUF disables kernel TCP buffer
+            // auto-tuning (which scales up to 4-6MB) and caps high-RTT seedbox throughput.
+            #[cfg(not(target_os = "linux"))]
+            {
+                let sock = socket2::SockRef::from(s);
+                let _ = sock.set_recv_buffer_size(512 * 1024);
+                let _ = sock.set_send_buffer_size(256 * 1024);
+            }
         }
     }
 

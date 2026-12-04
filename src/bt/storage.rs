@@ -185,6 +185,11 @@ impl TorrentStorage {
         self.have.lock().unwrap().get(piece).copied().unwrap_or(false)
     }
 
+    pub fn with_have<R>(&self, f: impl FnOnce(&[bool]) -> R) -> R {
+        let h = self.have.lock().unwrap();
+        f(&h)
+    }
+
     pub fn have_count(&self) -> usize {
         self.have_count_atomic.load(Ordering::Relaxed)
     }
