@@ -1,6 +1,7 @@
 mod bencode;
 mod dht;
 mod metainfo;
+mod mse;
 mod storage;
 mod torrent;
 mod tracker;

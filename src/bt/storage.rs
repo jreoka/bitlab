@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
@@ -91,8 +91,12 @@ pub struct TorrentStorage {
     meta: Arc<TorrentMeta>,
     readahead: Arc<AtomicI64>,
     have: Mutex<Vec<bool>>,
+    have_count_atomic: AtomicUsize,
+    completed_selected_atomic: AtomicU64,
     selected_files: Mutex<HashSet<usize>>,
     ram: Mutex<RamCache>,
+    read_files: Mutex<HashMap<usize, Arc<File>>>,
+    in_flight_disk_pieces: Mutex<HashMap<usize, usize>>,
     piece_notify: Notify,
     flush_tx: mpsc::UnboundedSender<FlushCmd>,
     pending_writes: AtomicUsize,
@@ -110,6 +114,8 @@ impl TorrentStorage {
 
         let num_pieces = meta.num_pieces();
         let initial_have = load_have_bitmap(&save_dir, num_pieces);
+        let initial_have_count = initial_have.iter().filter(|&&b| b).count();
+        let initial_completed = compute_completed_selected_bytes(&meta, &initial_have, &HashSet::new());
         let (flush_tx, flush_rx) = mpsc::unbounded_channel();
 
         let storage = Arc::new(Self {
@@ -117,8 +123,12 @@ impl TorrentStorage {
             meta: meta.clone(),
             readahead,
             have: Mutex::new(initial_have),
+            have_count_atomic: AtomicUsize::new(initial_have_count),
+            completed_selected_atomic: AtomicU64::new(initial_completed),
             selected_files: Mutex::new(HashSet::new()),
             ram: Mutex::new(RamCache::new()),
+            read_files: Mutex::new(HashMap::new()),
+            in_flight_disk_pieces: Mutex::new(HashMap::new()),
             piece_notify: Notify::new(),
             flush_tx,
             pending_writes: AtomicUsize::new(0),
@@ -142,21 +152,31 @@ impl TorrentStorage {
         let Some(entry) = self.meta.file_infos.get(file_idx) else {
             bail!("file index {file_idx} out of bounds");
         };
-        let is_new = self.selected_files.lock().unwrap().insert(file_idx);
-        if is_new && !entry.is_padding {
-            let disk_path = self.save_dir.join(&entry.relative_filename);
-            if !disk_path.exists() && entry.len > 0 {
-                // Ensure any pieces overlapping an uncreated file (e.g., boundary pieces
-                // previously verified for a sibling file) are fetched cleanly for this file.
-                if let Some(range) = self.meta.file_range_to_pieces(file_idx, 0, entry.len) {
-                    let mut h = self.have.lock().unwrap();
-                    for p in range {
-                        if p < h.len() {
-                            h[p] = false;
+        let mut sel = self.selected_files.lock().unwrap();
+        let is_new = sel.insert(file_idx);
+        if is_new {
+            let mut h = self.have.lock().unwrap();
+            if !entry.is_padding {
+                let disk_path = self.save_dir.join(&entry.relative_filename);
+                if !disk_path.exists() && entry.len > 0 {
+                    // Ensure any pieces overlapping an uncreated file (e.g., boundary pieces
+                    // previously verified for a sibling file) are fetched cleanly for this file.
+                    if let Some(range) = self.meta.file_range_to_pieces(file_idx, 0, entry.len) {
+                        let mut cleared = 0usize;
+                        for p in range {
+                            if p < h.len() && h[p] {
+                                h[p] = false;
+                                cleared += 1;
+                            }
+                        }
+                        if cleared > 0 {
+                            self.have_count_atomic.fetch_sub(cleared, Ordering::Relaxed);
                         }
                     }
                 }
             }
+            let recomputed = compute_completed_selected_bytes(&self.meta, &h, &sel);
+            self.completed_selected_atomic.store(recomputed, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -166,29 +186,17 @@ impl TorrentStorage {
     }
 
     pub fn have_count(&self) -> usize {
-        self.have.lock().unwrap().iter().filter(|&&b| b).count()
+        self.have_count_atomic.load(Ordering::Relaxed)
     }
 
     pub fn is_complete(&self) -> bool {
-        let h = self.have.lock().unwrap();
-        !h.is_empty() && h.iter().all(|&b| b)
+        let n = self.meta.num_pieces();
+        n > 0 && self.have_count_atomic.load(Ordering::Relaxed) == n
     }
 
+    /// O(1) lock-free read of verified bytes across selected files.
     pub fn completed_selected_bytes(&self) -> u64 {
-        let selected: Vec<usize> = self.selected_files.lock().unwrap().iter().copied().collect();
-        let have = self.have.lock().unwrap();
-        let mut total = 0u64;
-        for (p, &ok) in have.iter().enumerate() {
-            if !ok {
-                continue;
-            }
-            for sl in self.meta.piece_to_file_slices(p) {
-                if selected.is_empty() || selected.contains(&sl.file_idx) {
-                    total = total.saturating_add(sl.len as u64);
-                }
-            }
-        }
-        total
+        self.completed_selected_atomic.load(Ordering::Relaxed)
     }
 
     pub fn have_bitfield_bytes(&self) -> Vec<u8> {
@@ -210,17 +218,44 @@ impl TorrentStorage {
             let mut ram = self.ram.lock().unwrap();
             ram.insert(piece, data.clone(), budget, cursor_piece, protect_pieces);
         }
-        {
+        let newly_marked = {
             let mut h = self.have.lock().unwrap();
-            if piece < h.len() {
+            if piece < h.len() && !h[piece] {
                 h[piece] = true;
+                true
+            } else {
+                false
+            }
+        };
+        if newly_marked {
+            self.have_count_atomic.fetch_add(1, Ordering::Relaxed);
+            let sel = self.selected_files.lock().unwrap();
+            let mut added = 0u64;
+            for sl in self.meta.piece_to_file_slices(piece) {
+                if sel.is_empty() || sel.contains(&sl.file_idx) {
+                    added = added.saturating_add(sl.len as u64);
+                }
+            }
+            if added > 0 {
+                self.completed_selected_atomic.fetch_add(added, Ordering::Relaxed);
             }
         }
         self.dirty_since_save.store(true, Ordering::Relaxed);
         self.piece_notify.notify_waiters();
+        {
+            let mut inflight = self.in_flight_disk_pieces.lock().unwrap();
+            *inflight.entry(piece).or_insert(0) += 1;
+        }
         self.pending_writes.fetch_add(1, Ordering::Release);
         if self.flush_tx.send(FlushCmd::WritePiece { piece, data }).is_err() {
             self.pending_writes.fetch_sub(1, Ordering::AcqRel);
+            let mut inflight = self.in_flight_disk_pieces.lock().unwrap();
+            if let Some(c) = inflight.get_mut(&piece) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    inflight.remove(&piece);
+                }
+            }
         }
     }
 
@@ -279,19 +314,62 @@ impl TorrentStorage {
             }
         }
 
-        // Flush pending disk writes only when writes are actually queued in the background worker.
-        if self.pending_writes.load(Ordering::Acquire) > 0 {
+        // Only stall on disk flush if THIS specific piece is still queued in the flush worker.
+        // Evicted pieces already on disk (e.g. backward seeks) read immediately without waiting
+        // behind unrelated forward writes.
+        let piece_pending = self.in_flight_disk_pieces.lock().unwrap().contains_key(&piece);
+        if piece_pending {
             self.flush_pending().await;
         }
 
         let meta = self.meta.clone();
         let save_dir = self.save_dir.clone();
         let selected: HashSet<usize> = self.selected_files.lock().unwrap().clone();
+        // Prepare or reuse cached read-only Arc<File> descriptors for slices overlapping this piece.
+        let req_end = offset + len;
+        let mut slice_handles: Vec<(usize, usize, u64, Arc<File>)> = Vec::new();
+        for sl in meta.piece_to_file_slices(piece) {
+            let sl_start = sl.piece_offset;
+            let sl_end = sl.piece_offset + sl.len;
+            let ov_start = sl_start.max(offset);
+            let ov_end = sl_end.min(req_end);
+            if ov_start >= ov_end {
+                continue;
+            }
+            let entry = &meta.file_infos[sl.file_idx];
+            if entry.is_padding || (!selected.is_empty() && !selected.contains(&sl.file_idx)) {
+                continue;
+            }
+            let file_pos = sl.file_offset + (ov_start - sl_start) as u64;
+            let f = self.get_or_open_read_file(sl.file_idx, &save_dir, &entry.relative_filename)?;
+            slice_handles.push((ov_start - offset, ov_end - offset, file_pos, f));
+        }
+
         tokio::task::spawn_blocking(move || {
-            read_piece_slice_from_disk(&save_dir, &meta, &selected, piece, offset, len)
+            let mut out = BytesMut::with_capacity(len);
+            out.resize(len, 0);
+            for (dst_start, dst_end, file_pos, file) in slice_handles {
+                read_exact_at(&file, file_pos, &mut out[dst_start..dst_end])?;
+            }
+            Ok(out.freeze())
         })
         .await
         .context("disk read task panicked")?
+    }
+
+    fn get_or_open_read_file(
+        &self,
+        file_idx: usize,
+        save_dir: &Path,
+        rel_path: &Path,
+    ) -> Result<Arc<File>> {
+        if let Some(f) = self.read_files.lock().unwrap().get(&file_idx).cloned() {
+            return Ok(f);
+        }
+        let path = save_dir.join(rel_path);
+        let file = Arc::new(File::open(&path).with_context(|| format!("open {}", path.display()))?);
+        self.read_files.lock().unwrap().insert(file_idx, file.clone());
+        Ok(file)
     }
 
     pub fn save_fastresume_now(&self) {
@@ -319,6 +397,25 @@ impl Drop for TorrentStorage {
     }
 }
 
+fn compute_completed_selected_bytes(
+    meta: &TorrentMeta,
+    have: &[bool],
+    selected: &HashSet<usize>,
+) -> u64 {
+    let mut total = 0u64;
+    for (p, &ok) in have.iter().enumerate() {
+        if !ok {
+            continue;
+        }
+        for sl in meta.piece_to_file_slices(p) {
+            if selected.is_empty() || selected.contains(&sl.file_idx) {
+                total = total.saturating_add(sl.len as u64);
+            }
+        }
+    }
+    total
+}
+
 fn disk_flush_worker(weak: std::sync::Weak<TorrentStorage>, mut rx: mpsc::UnboundedReceiver<FlushCmd>) {
     let mut open_files: HashMap<usize, File> = HashMap::new();
     let mut writes_since_save = 0usize;
@@ -334,6 +431,15 @@ fn disk_flush_worker(weak: std::sync::Weak<TorrentStorage>, mut rx: mpsc::Unboun
                     tracing::warn!("disk write piece {piece} failed: {e}");
                 } else {
                     writes_since_save += 1;
+                }
+                {
+                    let mut inflight = st.in_flight_disk_pieces.lock().unwrap();
+                    if let Some(c) = inflight.get_mut(&piece) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            inflight.remove(&piece);
+                        }
+                    }
                 }
                 st.pending_writes.fetch_sub(1, Ordering::AcqRel);
                 if writes_since_save >= 16 || last_save.elapsed() >= Duration::from_secs(1) {
@@ -450,40 +556,6 @@ fn mark_sparse_windows(file: &File) {
             std::ptr::null_mut(),
         );
     }
-}
-
-fn read_piece_slice_from_disk(
-    save_dir: &Path,
-    meta: &TorrentMeta,
-    selected: &HashSet<usize>,
-    piece: usize,
-    offset: usize,
-    len: usize,
-) -> Result<Bytes> {
-    let mut out = BytesMut::with_capacity(len);
-    out.resize(len, 0);
-    let req_end = offset + len;
-
-    for sl in meta.piece_to_file_slices(piece) {
-        let sl_start = sl.piece_offset;
-        let sl_end = sl.piece_offset + sl.len;
-        let ov_start = sl_start.max(offset);
-        let ov_end = sl_end.min(req_end);
-        if ov_start >= ov_end {
-            continue;
-        }
-        let entry = &meta.file_infos[sl.file_idx];
-        if entry.is_padding || (!selected.is_empty() && !selected.contains(&sl.file_idx)) {
-            continue;
-        }
-        let file_pos = sl.file_offset + (ov_start - sl_start) as u64;
-        let dst = &mut out[ov_start - offset..ov_end - offset];
-        let path = save_dir.join(&entry.relative_filename);
-        let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
-        read_exact_at(&file, file_pos, dst)?;
-    }
-
-    Ok(out.freeze())
 }
 
 #[cfg(unix)]
@@ -612,23 +684,29 @@ mod tests {
 
         // Only select file 0.
         st.select_file(0).unwrap();
+        assert_eq!(st.completed_selected_bytes(), 0);
         st.mark_verified_and_flush(0, Bytes::from(p0.clone()), 0);
+        assert_eq!(st.completed_selected_bytes(), 20 * 1024);
         st.flush_pending().await;
 
         assert!(dir.join("pack/ep0.bin").exists());
         assert!(!dir.join("pack/ep1.bin").exists());
 
-        // Clear RAM cache manually to exercise disk fallback pread.
+        // Clear RAM cache manually to exercise disk fallback pread + cached read handle.
         st.ram.lock().unwrap().pieces.clear();
         let slice = st.read_piece_slice(0, 1024, 2048).await.unwrap();
         assert_eq!(slice.as_ref(), &vec![0xAAu8; 2048][..]);
+        assert!(st.read_files.lock().unwrap().contains_key(&0));
 
         // Reopen fastresume and check selecting unselected ep1 invalidates boundary piece 0 cleanly.
         drop(st);
         let st2 = TorrentStorage::open(dir.clone(), meta, Arc::new(AtomicI64::new(1 << 20))).unwrap();
         assert!(st2.have_piece(0));
+        assert_eq!(st2.have_count(), 1);
         st2.select_file(1).unwrap();
         assert!(!st2.have_piece(0));
+        assert_eq!(st2.have_count(), 0);
+        assert_eq!(st2.completed_selected_bytes(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

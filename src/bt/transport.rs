@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use bytes::{Buf, BytesMut};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::io;
@@ -7,27 +8,29 @@ use std::pin::Pin;
 use std::sync::{Arc, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use super::metainfo::Id20;
+use super::mse::{self, Rc4};
 use super::wire::{self, Handshake};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const DEFAULT_UTP_STAGGER: Duration = Duration::from_millis(75);
 const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_CONCURRENT_INBOUND_HANDSHAKES: usize = 64;
+const BT_PSTR_HEADER: &[u8; 20] = b"\x13BitTorrent protocol";
 
-pub enum PeerStream {
+enum RawPeerStream {
     Tcp(TcpStream),
     Utp(librqbit_utp::UtpStream),
 }
 
-impl PeerStream {
-    pub fn set_nodelay(&self) {
-        if let PeerStream::Tcp(s) = self {
+impl RawPeerStream {
+    fn set_nodelay(&self) {
+        if let RawPeerStream::Tcp(s) = self {
             let _ = s.set_nodelay(true);
             let sock = socket2::SockRef::from(s);
             let _ = sock.set_recv_buffer_size(512 * 1024);
@@ -35,11 +38,111 @@ impl PeerStream {
         }
     }
 
-    pub fn transport_name(&self) -> &'static str {
+    fn transport_name(&self) -> &'static str {
         match self {
-            PeerStream::Tcp(_) => "tcp",
-            PeerStream::Utp(_) => "utp",
+            RawPeerStream::Tcp(_) => "tcp",
+            RawPeerStream::Utp(_) => "utp",
         }
+    }
+}
+
+impl AsyncRead for RawPeerStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            RawPeerStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            RawPeerStream::Utp(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RawPeerStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            RawPeerStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            RawPeerStream::Utp(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            RawPeerStream::Tcp(s) => Pin::new(s).poll_flush(cx),
+            RawPeerStream::Utp(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            RawPeerStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            RawPeerStream::Utp(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+pub struct PeerStream {
+    raw: RawPeerStream,
+    rc4_read: Option<Rc4>,
+    rc4_write: Option<Rc4>,
+    read_prefix: BytesMut,
+    enc_pending: BytesMut,
+    encrypted: bool,
+}
+
+impl PeerStream {
+    fn from_raw(raw: RawPeerStream) -> Self {
+        Self {
+            raw,
+            rc4_read: None,
+            rc4_write: None,
+            read_prefix: BytesMut::new(),
+            enc_pending: BytesMut::new(),
+            encrypted: false,
+        }
+    }
+
+    fn apply_mse(&mut self, rc4_read: Option<Rc4>, rc4_write: Option<Rc4>, leftover_plain: BytesMut) {
+        self.encrypted = rc4_read.is_some() || rc4_write.is_some();
+        self.rc4_read = rc4_read;
+        self.rc4_write = rc4_write;
+        self.read_prefix = leftover_plain;
+    }
+
+    pub fn set_nodelay(&self) {
+        self.raw.set_nodelay();
+    }
+
+    pub fn transport_name(&self) -> &'static str {
+        match (self.raw.transport_name(), self.encrypted) {
+            ("tcp", true) => "tcp+mse",
+            ("utp", true) => "utp+mse",
+            (name, _) => name,
+        }
+    }
+
+    fn poll_drain_enc(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        while !self.enc_pending.is_empty() {
+            match Pin::new(&mut self.raw).poll_write(cx, &self.enc_pending) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero on encrypted peer stream",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.enc_pending.advance(n);
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -49,9 +152,25 @@ impl AsyncRead for PeerStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            PeerStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
-            PeerStream::Utp(s) => Pin::new(s).poll_read(cx, buf),
+        let this = self.get_mut();
+        if !this.read_prefix.is_empty() {
+            let take = this.read_prefix.len().min(buf.remaining());
+            buf.put_slice(&this.read_prefix[..take]);
+            this.read_prefix.advance(take);
+            return Poll::Ready(Ok(()));
+        }
+        let before = buf.filled().len();
+        match Pin::new(&mut this.raw).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if let Some(rc4) = &mut this.rc4_read {
+                    let newly = &mut buf.filled_mut()[before..];
+                    if !newly.is_empty() {
+                        rc4.apply_keystream(newly);
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
         }
     }
 }
@@ -62,24 +181,50 @@ impl AsyncWrite for PeerStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            PeerStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
-            PeerStream::Utp(s) => Pin::new(s).poll_write(cx, buf),
+        let this = self.get_mut();
+        if this.rc4_write.is_none() {
+            return Pin::new(&mut this.raw).poll_write(cx, buf);
         }
+        if !this.enc_pending.is_empty() {
+            match this.poll_drain_enc(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let take = buf.len().min(65536);
+        this.enc_pending.extend_from_slice(&buf[..take]);
+        if let Some(rc4) = &mut this.rc4_write {
+            rc4.apply_keystream(&mut this.enc_pending);
+        }
+        // Best-effort immediate write; any remainder stays safely buffered in enc_pending.
+        if let Poll::Ready(Ok(n)) = Pin::new(&mut this.raw).poll_write(cx, &this.enc_pending) {
+            this.enc_pending.advance(n);
+        }
+        Poll::Ready(Ok(take))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            PeerStream::Tcp(s) => Pin::new(s).poll_flush(cx),
-            PeerStream::Utp(s) => Pin::new(s).poll_flush(cx),
+        let this = self.get_mut();
+        match this.poll_drain_enc(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
         }
+        Pin::new(&mut this.raw).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            PeerStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
-            PeerStream::Utp(s) => Pin::new(s).poll_shutdown(cx),
+        let this = self.get_mut();
+        match this.poll_drain_enc(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
         }
+        Pin::new(&mut this.raw).poll_shutdown(cx)
     }
 }
 
@@ -211,8 +356,8 @@ impl TransportManager {
         self.inner.torrents.write().unwrap().remove(info_hash);
     }
 
-    /// Connects using Happy-Eyeballs TCP + staggered uTP (falling back cleanly between them),
-    /// then completes the BitTorrent handshake.
+    /// Connects using Happy-Eyeballs TCP + staggered uTP, attempts fast plaintext handshake first,
+    /// and automatically falls back to MSE/PE encrypted handshake if the peer rejects plaintext.
     pub async fn connect_peer(
         &self,
         addr: SocketAddr,
@@ -227,7 +372,19 @@ impl TransportManager {
 
         let stream = self.race_connect(addr).await?;
         stream.set_nodelay();
-        self.client_handshake(stream, addr, info_hash).await
+        match self.client_handshake(stream, addr, info_hash).await {
+            Ok(ok) => Ok(ok),
+            Err(plain_err) => {
+                // Peers requiring protocol encryption reject or RST plaintext handshakes.
+                // Retry once over a fresh connection with MSE/PE.
+                let mse_stream = self
+                    .race_connect(addr)
+                    .await
+                    .map_err(|_| plain_err)?;
+                mse_stream.set_nodelay();
+                self.client_handshake_mse(mse_stream, info_hash).await
+            }
+        }
     }
 
     async fn race_connect(&self, addr: SocketAddr) -> Result<PeerStream> {
@@ -242,7 +399,7 @@ impl TransportManager {
                 .await
                 .context("tcp connect timeout")?
                 .context("tcp connect failed")?;
-            return Ok(PeerStream::Tcp(tcp));
+            return Ok(PeerStream::from_raw(RawPeerStream::Tcp(tcp)));
         };
 
         let stagger = self.inner.cfg.utp_stagger;
@@ -251,7 +408,7 @@ impl TransportManager {
 
         let tcp_fut = async move {
             match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-                Ok(Ok(s)) => Ok(PeerStream::Tcp(s)),
+                Ok(Ok(s)) => Ok(PeerStream::from_raw(RawPeerStream::Tcp(s))),
                 Ok(Err(e)) => {
                     tcp_failed_c.notify_one();
                     Err(anyhow::anyhow!("tcp connect error: {e}"))
@@ -272,7 +429,7 @@ impl TransportManager {
                 .await
                 .context("utp connect timeout")?
                 .context("utp connect failed")?;
-            Ok::<PeerStream, anyhow::Error>(PeerStream::Utp(s))
+            Ok::<PeerStream, anyhow::Error>(PeerStream::from_raw(RawPeerStream::Utp(s)))
         };
 
         tokio::pin!(tcp_fut);
@@ -323,6 +480,31 @@ impl TransportManager {
         }
         Ok((stream, remote_hs))
     }
+
+    async fn client_handshake_mse(
+        &self,
+        mut stream: PeerStream,
+        info_hash: Id20,
+    ) -> Result<(PeerStream, Handshake)> {
+        let hs = Handshake::new(info_hash, self.inner.peer_id);
+        let hs_bytes = hs.to_bytes();
+        let timeout = self.inner.cfg.connect_timeout.max(Duration::from_secs(2));
+        let remote_hs = tokio::time::timeout(timeout, async {
+            let neg = mse::initiator_handshake(&mut stream.raw, info_hash, &hs_bytes).await?;
+            stream.apply_mse(neg.rc4_read, neg.rc4_write, neg.leftover_plain);
+            wire::read_handshake(&mut stream).await
+        })
+        .await
+        .context("mse handshake timeout")??;
+
+        if remote_hs.info_hash != info_hash {
+            bail!("peer info_hash mismatch");
+        }
+        if remote_hs.peer_id == self.inner.peer_id {
+            bail!("connected to self");
+        }
+        Ok((stream, remote_hs))
+    }
 }
 
 impl Drop for TransportManager {
@@ -341,7 +523,7 @@ async fn tcp_accept_loop(weak: Weak<TransportInner>) {
             _ = inner.shutdown.notified() => return,
             res = inner.tcp_listener.accept() => {
                 if let Ok((stream, addr)) = res {
-                    let s = PeerStream::Tcp(stream);
+                    let s = PeerStream::from_raw(RawPeerStream::Tcp(stream));
                     s.set_nodelay();
                     spawn_inbound_handler(Arc::downgrade(&inner), s, addr);
                 }
@@ -364,7 +546,11 @@ async fn utp_accept_loop(weak: Weak<TransportInner>) {
                 match res {
                     Ok(stream) => {
                         let addr = stream.remote_addr();
-                        spawn_inbound_handler(Arc::downgrade(&inner), PeerStream::Utp(stream), addr);
+                        spawn_inbound_handler(
+                            Arc::downgrade(&inner),
+                            PeerStream::from_raw(RawPeerStream::Utp(stream)),
+                            addr,
+                        );
                     }
                     Err(_) => {
                         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -387,11 +573,54 @@ fn spawn_inbound_handler(weak: Weak<TransportInner>, mut stream: PeerStream, add
     };
     tokio::spawn(async move {
         let _permit = permit;
-        let Ok(Ok(remote_hs)) =
-            tokio::time::timeout(INBOUND_HANDSHAKE_TIMEOUT, wire::read_handshake(&mut stream)).await
-        else {
+        let mut first20 = [0u8; 20];
+        if tokio::time::timeout(INBOUND_HANDSHAKE_TIMEOUT, stream.raw.read_exact(&mut first20))
+            .await
+            .is_err()
+        {
             return;
+        }
+
+        let remote_hs = if &first20 == BT_PSTR_HEADER {
+            let mut rest = [0u8; 48];
+            let Ok(Ok(_)) = tokio::time::timeout(
+                INBOUND_HANDSHAKE_TIMEOUT,
+                stream.raw.read_exact(&mut rest),
+            )
+            .await
+            else {
+                return;
+            };
+            let mut full = [0u8; 68];
+            full[..20].copy_from_slice(&first20);
+            full[20..].copy_from_slice(&rest);
+            let Ok(hs) = Handshake::from_bytes(&full) else {
+                return;
+            };
+            hs
+        } else {
+            let known_hashes: Vec<Id20> = inner.torrents.read().unwrap().keys().copied().collect();
+            let Ok(Ok(neg)) = tokio::time::timeout(
+                INBOUND_HANDSHAKE_TIMEOUT,
+                mse::responder_handshake(&mut stream.raw, &first20, &known_hashes),
+            )
+            .await
+            else {
+                return;
+            };
+            stream.apply_mse(neg.rc4_read, neg.rc4_write, neg.leftover_plain);
+            let Ok(Ok(hs)) =
+                tokio::time::timeout(INBOUND_HANDSHAKE_TIMEOUT, wire::read_handshake(&mut stream))
+                    .await
+            else {
+                return;
+            };
+            if hs.info_hash != neg.info_hash {
+                return;
+            }
+            hs
         };
+
         if remote_hs.peer_id == inner.peer_id {
             return;
         }
@@ -499,10 +728,12 @@ mod tests {
         drop(inbound);
 
         // Verify direct uTP fallback works when TCP port refuses connection:
-        // create an acceptor with closed TCP listener simulation by using uTP client connect directly.
         let utp_srv = mgr_srv.inner.utp_sock.as_ref().unwrap().bind_addr();
         let utp_cli = mgr_cli.inner.utp_sock.as_ref().unwrap().clone();
-        let mut s = utp_cli.connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), utp_srv.port())).await.unwrap();
+        let mut s = utp_cli
+            .connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), utp_srv.port()))
+            .await
+            .unwrap();
         let hs_req = Handshake::new(ih, *b"-BL0001-UTPCLIENT003");
         wire::write_handshake(&mut s, &hs_req).await.unwrap();
         let hs_ack = wire::read_handshake(&mut s).await.unwrap();
@@ -512,5 +743,66 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(inbound2.stream.transport_name(), "utp");
+    }
+
+    #[tokio::test]
+    async fn test_mse_fallback_for_encryption_required_peer() {
+        let ih = Id20::from_hex("2222222222222222222222222222222222222222").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+
+        // Mock an encryption-required peer: drops plaintext BT handshake, accepts MSE/PE.
+        let srv_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut first20 = [0u8; 20];
+                if sock.read_exact(&mut first20).await.is_err() {
+                    continue;
+                }
+                if &first20 == BT_PSTR_HEADER {
+                    // Reject plaintext!
+                    drop(sock);
+                    continue;
+                }
+                let mut ps = PeerStream::from_raw(RawPeerStream::Tcp(sock));
+                let neg = mse::responder_handshake(&mut ps.raw, &first20, &[ih])
+                    .await
+                    .unwrap();
+                ps.apply_mse(neg.rc4_read, neg.rc4_write, neg.leftover_plain);
+                let cli_hs = wire::read_handshake(&mut ps).await.unwrap();
+                assert_eq!(cli_hs.info_hash, ih);
+                let rep = Handshake::new(ih, *b"-BL0001-MSESRV000001");
+                wire::write_handshake(&mut ps, &rep).await.unwrap();
+                // Exchange one encrypted BitTorrent wire message to prove RC4 framing works.
+                let mut reader = wire::PeerReader::new(ps);
+                let msg = reader.read_msg().await.unwrap().unwrap();
+                assert!(matches!(msg, wire::WireMsg::Interested));
+                return;
+            }
+            panic!("did not receive MSE fallback connection");
+        });
+
+        let mgr_cli = TransportManager::start(
+            TransportConfig {
+                listen_port: 0,
+                bind_v4_only: true,
+                enable_utp: false,
+                allow_private: true,
+                connect_timeout: Duration::from_secs(2),
+                utp_stagger: Duration::from_millis(80),
+            },
+            *b"-BL0001-MSECLI000002",
+        )
+        .await
+        .unwrap();
+
+        let (mut stream, hs) = mgr_cli.connect_peer(srv_addr, ih).await.unwrap();
+        assert_eq!(hs.peer_id, *b"-BL0001-MSESRV000001");
+        assert_eq!(stream.transport_name(), "tcp+mse");
+        let mut scratch = BytesMut::new();
+        wire::write_batch(&mut stream, &mut scratch, &[wire::WireMsg::Interested])
+            .await
+            .unwrap();
+        srv_task.await.unwrap();
     }
 }

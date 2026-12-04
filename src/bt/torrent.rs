@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use bytes::{Bytes, BytesMut};
+use rand::seq::SliceRandom;
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -511,6 +512,7 @@ struct PeerConn {
     am_interested: bool,
     peer_choking: bool,
     peer_bitfield: Vec<bool>,
+    have_count: usize,
     pending_bitfield: Option<Bytes>,
     pending_have_all: bool,
     pending_haves: Vec<u32>,
@@ -521,7 +523,10 @@ struct PeerConn {
     target_queue: usize,
     peer_reqq: usize,
     bytes_this_tick: u64,
+    total_bytes_received: u64,
     ewma_bps: u64,
+    srtt_ms: u64,
+    last_timeout: Option<Instant>,
     choked_since: Instant,
     connected_at: Instant,
     ut_metadata_id: Option<u8>,
@@ -559,12 +564,14 @@ impl PieceBuf {
         self.chunks.len() >= 4 && self.received_chunks * 4 >= self.chunks.len() * 3
     }
 
-    fn assemble(&self) -> Bytes {
-        let mut out = BytesMut::with_capacity(self.piece_len);
-        for b in self.chunks.iter().flatten() {
-            out.extend_from_slice(b);
+    fn take_for_verify(&mut self) -> (usize, Vec<Bytes>) {
+        let mut parts = Vec::with_capacity(self.chunks.len());
+        for slot in &mut self.chunks {
+            if let Some(b) = slot.take() {
+                parts.push(b);
+            }
         }
-        out.freeze()
+        (self.piece_len, parts)
     }
 }
 
@@ -815,9 +822,16 @@ impl TorrentActor {
                     self.announce_tracker_urls(added, TrackerEvent::Started);
                 }
             }
-            ActorCmd::AddPeers(addrs) => {
+            ActorCmd::AddPeers(mut addrs) => {
+                if addrs.len() > 1 {
+                    addrs.shuffle(&mut rand::rng());
+                }
+                let mut front_budget = 8usize;
                 for a in addrs {
-                    self.enqueue_peer(a);
+                    let prioritize_front = front_budget > 0;
+                    if self.enqueue_peer_with_priority(a, prioritize_front) && prioritize_front {
+                        front_budget -= 1;
+                    }
                 }
                 if !self.paused {
                     self.dial_peers();
@@ -870,22 +884,34 @@ impl TorrentActor {
     }
 
     fn enqueue_peer(&mut self, addr: SocketAddr) {
+        self.enqueue_peer_with_priority(addr, false);
+    }
+
+    fn enqueue_peer_with_priority(&mut self, addr: SocketAddr, front: bool) -> bool {
         if addr.port() == 0 {
-            return;
+            return false;
         }
         if !self.deps.allow_private && crate::netguard::is_private_address_ip(&addr.ip()) {
-            return;
+            return false;
         }
         if addr == self.deps.transport.local_addr() {
-            return;
+            return false;
         }
         if self.known_peers.insert(addr) {
             if addr.is_ipv4() {
-                self.peer_queue.push_back(addr);
+                if front {
+                    self.peer_queue.push_front(addr);
+                } else {
+                    self.peer_queue.push_back(addr);
+                }
+            } else if front {
+                self.peer_queue_v6.push_front(addr);
             } else {
                 self.peer_queue_v6.push_back(addr);
             }
+            return true;
         }
+        false
     }
 
     fn dial_peers(&mut self) {
@@ -1015,6 +1041,7 @@ impl TorrentActor {
             am_interested: false,
             peer_choking: true,
             peer_bitfield: vec![false; num_pieces],
+            have_count: 0,
             pending_bitfield: None,
             pending_have_all: false,
             pending_haves: Vec::new(),
@@ -1025,7 +1052,10 @@ impl TorrentActor {
             target_queue: INITIAL_PROBE_QUEUE,
             peer_reqq: MAX_QUEUE_TARGET,
             bytes_this_tick: 0,
+            total_bytes_received: 0,
             ewma_bps: 0,
+            srtt_ms: 0,
+            last_timeout: None,
             choked_since: now,
             connected_at: now,
             ut_metadata_id: None,
@@ -1199,9 +1229,10 @@ impl TorrentActor {
                     .map(|m| m.num_pieces());
                 if let Some(p) = self.peers.get_mut(&conn_id) {
                     if let Some(np) = num_pieces {
-                        if (idx as usize) < np {
+                        if (idx as usize) < np && !p.peer_bitfield[idx as usize] {
                             p.peer_bitfield[idx as usize] = true;
-                            p.is_seeder = p.peer_bitfield.iter().all(|&b| b);
+                            p.have_count += 1;
+                            p.is_seeder = np > 0 && p.have_count == np;
                         }
                     } else if p.pending_haves.len() < 4096 {
                         p.pending_haves.push(idx);
@@ -1219,8 +1250,8 @@ impl TorrentActor {
                     .map(|m| m.num_pieces());
                 if let Some(p) = self.peers.get_mut(&conn_id) {
                     if let Some(np) = num_pieces {
-                        apply_bitfield_slice(&mut p.peer_bitfield, &bf, np);
-                        p.is_seeder = !p.peer_bitfield.is_empty() && p.peer_bitfield.iter().all(|&b| b);
+                        p.have_count = apply_bitfield_slice(&mut p.peer_bitfield, &bf, np);
+                        p.is_seeder = np > 0 && p.have_count == np;
                     } else {
                         p.pending_bitfield = Some(bf);
                     }
@@ -1236,9 +1267,10 @@ impl TorrentActor {
                     .as_ref()
                     .map(|m| m.num_pieces());
                 if let Some(p) = self.peers.get_mut(&conn_id) {
-                    if num_pieces.is_some() {
+                    if let Some(np) = num_pieces {
                         p.peer_bitfield.fill(true);
-                        p.is_seeder = !p.peer_bitfield.is_empty();
+                        p.have_count = np;
+                        p.is_seeder = np > 0;
                     } else {
                         p.pending_have_all = true;
                     }
@@ -1248,6 +1280,7 @@ impl TorrentActor {
             WireMsg::HaveNone => {
                 if let Some(p) = self.peers.get_mut(&conn_id) {
                     p.peer_bitfield.fill(false);
+                    p.have_count = 0;
                     p.pending_have_all = false;
                     p.pending_bitfield = None;
                     p.pending_haves.clear();
@@ -1458,18 +1491,21 @@ impl TorrentActor {
         for peer in self.peers.values_mut() {
             peer.meta_in_flight.clear();
             peer.peer_bitfield = vec![false; num_pieces];
+            peer.have_count = 0;
             if peer.pending_have_all {
                 peer.peer_bitfield.fill(true);
+                peer.have_count = num_pieces;
             } else if let Some(raw_bf) = peer.pending_bitfield.take() {
-                apply_bitfield_slice(&mut peer.peer_bitfield, &raw_bf, num_pieces);
+                peer.have_count = apply_bitfield_slice(&mut peer.peer_bitfield, &raw_bf, num_pieces);
             }
             for idx in peer.pending_haves.drain(..) {
-                if (idx as usize) < num_pieces {
+                if (idx as usize) < num_pieces && !peer.peer_bitfield[idx as usize] {
                     peer.peer_bitfield[idx as usize] = true;
+                    peer.have_count += 1;
                 }
             }
             peer.pending_have_all = false;
-            peer.is_seeder = !peer.peer_bitfield.is_empty() && peer.peer_bitfield.iter().all(|&b| b);
+            peer.is_seeder = num_pieces > 0 && peer.have_count == num_pieces;
             send_our_bitfield(peer, &st);
         }
 
@@ -1499,8 +1535,17 @@ impl TorrentActor {
         if let Some(p) = self.peers.get_mut(&conn_id) {
             let sent_at = p.in_flight.remove(&(piece, begin));
             p.bytes_this_tick = p.bytes_this_tick.saturating_add(got_len);
+            p.total_bytes_received = p.total_bytes_received.saturating_add(got_len);
+            if let Some(t) = sent_at {
+                let sample_ms = t.elapsed().as_millis().clamp(1, 10_000) as u64;
+                p.srtt_ms = if p.srtt_ms == 0 {
+                    sample_ms
+                } else {
+                    (p.srtt_ms * 3 + sample_ms) / 4
+                };
+            }
             // Bootstrap throughput & pipeline queue immediately on a new peer's first delivered chunk
-            // without shrinking below INITIAL_PROBE_QUEUE on high-RTT seedboxes.
+            // without starving high-RTT seedboxes.
             if p.ewma_bps == 0 {
                 let elapsed_ms = sent_at
                     .map(|t| t.elapsed().as_millis().max(5) as u64)
@@ -1509,13 +1554,13 @@ impl TorrentActor {
                     .clamp(UNPROVEN_PEER_PRIOR_BPS, 50 * 1024 * 1024);
                 p.ewma_bps = est_bps;
                 let adaptive = (((est_bps as f64) * 0.8) / (CHUNK_SIZE as f64)).round() as usize;
-                let fast_boost = if elapsed_ms <= 250 { 32 } else { INITIAL_PROBE_QUEUE };
+                let fast_boost = if elapsed_ms <= 250 { 32 } else { 20 };
                 let desired = adaptive.max(fast_boost).min(p.peer_reqq);
                 p.target_queue = p.target_queue.max(desired);
             }
         }
 
-        let mut ready_to_verify: Option<Bytes> = None;
+        let mut ready_to_verify: Option<(usize, Vec<Bytes>)> = None;
         let mut cancel_peers: Vec<u64> = Vec::new();
         if let Some(pb) = self.active_pieces.get_mut(&p_idx) {
             if c_idx < pb.chunks.len() && pb.chunks[c_idx].is_none() {
@@ -1531,7 +1576,7 @@ impl TorrentActor {
                 }
                 if pb.all_received() && !pb.verifying {
                     pb.verifying = true;
-                    ready_to_verify = Some(pb.assemble());
+                    ready_to_verify = Some(pb.take_for_verify());
                 }
             }
         }
@@ -1547,10 +1592,15 @@ impl TorrentActor {
             }
         }
 
-        if let Some(full_bytes) = ready_to_verify {
+        if let Some((piece_len, chunks)) = ready_to_verify {
             let expected_hash = meta.pieces[p_idx];
             let vtx = self.verify_tx.clone();
             tokio::task::spawn_blocking(move || {
+                let mut out = BytesMut::with_capacity(piece_len);
+                for b in chunks {
+                    out.extend_from_slice(&b);
+                }
+                let full_bytes = out.freeze();
                 let got = Sha1::digest(&full_bytes);
                 let res = if got.as_slice() == expected_hash {
                     Ok(full_bytes)
@@ -1922,11 +1972,22 @@ impl TorrentActor {
                         } else {
                             UNPROVEN_PEER_PRIOR_BPS
                         };
+                        let rtt_us = if p.srtt_ms > 0 {
+                            p.srtt_ms.saturating_mul(1000)
+                        } else {
+                            80_000
+                        };
                         let queue_bytes = ((p.in_flight.len() + 1) as u64) * (CHUNK_SIZE as u64);
-                        let mut est_us =
-                            queue_bytes.saturating_mul(1_000_000) / effective_bps.max(1);
+                        let mut est_us = rtt_us.saturating_add(
+                            queue_bytes.saturating_mul(1_000_000) / effective_bps.max(1),
+                        );
                         if p.suggested.contains(&(p_idx as u32)) {
                             est_us = est_us * 4 / 5;
+                        }
+                        if p.last_timeout
+                            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500))
+                        {
+                            est_us = est_us.saturating_add(500_000);
                         }
                         (est_us, std::cmp::Reverse(p.ewma_bps), p.in_flight.len())
                     })
@@ -2034,30 +2095,53 @@ impl TorrentActor {
             .copied()
             .collect();
 
+        let meta_opt = self.shared.meta_slot.read().unwrap().clone();
         for peer in self.peers.values_mut() {
             // 100ms tick -> multiply by 10 for instantaneous bytes/sec estimate.
+            // Preserve ewma_bps & target_queue when the peer is idle (e.g. readahead buffer full)
+            // or waiting within its normal RTT so fast seeders are never decayed or evicted.
             let pbps = peer.bytes_this_tick.saturating_mul(10);
             peer.bytes_this_tick = 0;
-            if pbps > 0 && peer.ewma_bps == 0 {
-                peer.ewma_bps = pbps;
-            } else {
-                peer.ewma_bps = (peer.ewma_bps * 3 + pbps) / 4;
+            let waiting_past_rtt = !peer.in_flight.is_empty()
+                && peer.in_flight.values().any(|&sent| {
+                    now.duration_since(sent).as_millis() as u64 >= peer.srtt_ms.max(150)
+                });
+            if pbps > 0 {
+                if peer.ewma_bps == 0 {
+                    peer.ewma_bps = pbps;
+                } else {
+                    peer.ewma_bps = (peer.ewma_bps * 3 + pbps) / 4;
+                }
+            } else if waiting_past_rtt {
+                peer.ewma_bps = (peer.ewma_bps * 3) / 4;
             }
             if peer.ewma_bps == 0 {
                 peer.target_queue = INITIAL_PROBE_QUEUE.min(peer.peer_reqq);
             } else {
+                let bdp_secs = (((peer.srtt_ms.max(200) as f64) * 2.0) / 1000.0).max(0.8);
                 let adaptive =
-                    (((peer.ewma_bps as f64) * 0.8) / (CHUNK_SIZE as f64)).round() as usize;
+                    (((peer.ewma_bps as f64) * bdp_secs) / (CHUNK_SIZE as f64)).round() as usize;
                 let min_q = MIN_MEASURED_QUEUE.min(peer.peer_reqq);
                 peer.target_queue = adaptive.clamp(min_q, peer.peer_reqq);
             }
 
+            let urgent_timeout = if peer.srtt_ms > 0 {
+                Duration::from_millis((peer.srtt_ms.saturating_mul(3)).clamp(700, 2500))
+            } else {
+                URGENT_STALE_TIMEOUT
+            };
+            let normal_timeout = if peer.srtt_ms > 0 {
+                Duration::from_millis((peer.srtt_ms.saturating_mul(4)).clamp(1200, 4000))
+            } else {
+                STALE_REQUEST_TIMEOUT
+            };
+
             for (&(p, b), &sent) in &peer.in_flight {
                 let p_usize = p as usize;
                 let timeout = if p_usize == cursor || waited_set.contains(&p_usize) {
-                    URGENT_STALE_TIMEOUT
+                    urgent_timeout
                 } else {
-                    STALE_REQUEST_TIMEOUT
+                    normal_timeout
                 };
                 if now.duration_since(sent) > timeout {
                     timed_out_chunks.push((peer.conn_id, p, b));
@@ -2067,7 +2151,8 @@ impl TorrentActor {
             peer.meta_in_flight
                 .retain(|_, sent| now.duration_since(*sent) <= META_STALE_TIMEOUT);
 
-            // Churn dead/permanently-choked/silent peers if spare candidates await dial slots.
+            // Churn dead/permanently-choked/silent peers if spare candidates await dial slots,
+            // but never evict a proven unchoked seeder just because the readahead buffer is full.
             if has_waiting_peers && active_peers_len >= MAX_ACTIVE_PEERS / 2 {
                 let stalled_choked = peer.peer_choking
                     && peer.allowed_fast.is_empty()
@@ -2075,8 +2160,9 @@ impl TorrentActor {
                     && now.duration_since(peer.choked_since) > CHOKE_CHURN_AFTER;
                 let silent_long = now.duration_since(peer.connected_at) > CHOKE_CHURN_AFTER
                     && !peer.ext_handshake_received
-                    && peer.ewma_bps == 0;
+                    && peer.total_bytes_received == 0;
                 let zero_output_long = has_meta
+                    && peer.total_bytes_received == 0
                     && peer.ewma_bps == 0
                     && now.duration_since(peer.connected_at) > SILENT_CHURN_AFTER;
                 if stalled_choked || silent_long || zero_output_long {
@@ -2086,11 +2172,22 @@ impl TorrentActor {
         }
 
         for (cid, piece, begin) in timed_out_chunks {
+            let cidx = (begin / CHUNK_SIZE) as usize;
+            let length = meta_opt
+                .as_ref()
+                .map(|m| m.chunk_len(piece as usize, cidx))
+                .unwrap_or(CHUNK_SIZE);
             if let Some(p) = self.peers.get_mut(&cid) {
-                p.in_flight.remove(&(piece, begin));
+                if p.in_flight.remove(&(piece, begin)).is_some() {
+                    let _ = p.write_tx.send(WireMsg::Cancel {
+                        index: piece,
+                        begin,
+                        length,
+                    });
+                }
+                p.last_timeout = Some(now);
                 p.target_queue = (p.target_queue / 2).max(MIN_MEASURED_QUEUE.min(p.peer_reqq));
             }
-            let cidx = (begin / CHUNK_SIZE) as usize;
             if let Some(pb) = self.active_pieces.get_mut(&(piece as usize)) {
                 if let Some(list) = pb.chunk_inflight.get_mut(cidx) {
                     list.retain(|(id, _)| *id != cid);
@@ -2355,14 +2452,21 @@ fn send_our_bitfield(peer: &mut PeerConn, storage: &TorrentStorage) {
     let _ = peer.write_tx.send(WireMsg::Bitfield(Bytes::from(bf)));
 }
 
-fn apply_bitfield_slice(dst: &mut [bool], raw: &[u8], num_pieces: usize) {
+fn apply_bitfield_slice(dst: &mut [bool], raw: &[u8], num_pieces: usize) -> usize {
+    let mut count = 0usize;
     for (i, slot) in dst.iter_mut().enumerate().take(num_pieces) {
         let byte_idx = i / 8;
         if byte_idx >= raw.len() {
-            break;
+            *slot = false;
+            continue;
         }
-        *slot = (raw[byte_idx] & (1 << (7 - (i % 8)))) != 0;
+        let bit = (raw[byte_idx] & (1 << (7 - (i % 8)))) != 0;
+        *slot = bit;
+        if bit {
+            count += 1;
+        }
     }
+    count
 }
 
 fn build_priority_list(
@@ -2871,6 +2975,155 @@ mod tests {
         let fast = st.try_read_ram_slice(0, 1024, 4096).expect("ram fast path hit");
         assert_eq!(fast.len(), 4096);
         assert!(fast.iter().all(|&b| b == 0x5A));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_idle_ewma_preserved_cancel_on_timeout_and_rtt_ect() {
+        let base =
+            std::env::temp_dir().join(format!("bitlab_opt_test_{}", rand::random::<u32>()));
+        let _ = std::fs::create_dir_all(&base);
+
+        let piece_len = 32 * 1024usize;
+        let num_pieces = 4usize;
+        let mut bw = BWriter::with_capacity(512);
+        bw.start_dict();
+        bw.push_str("length");
+        bw.push_int((piece_len * num_pieces) as i64);
+        bw.push_str("name");
+        bw.push_str("opt.mkv");
+        bw.push_str("piece length");
+        bw.push_int(piece_len as i64);
+        bw.push_str("pieces");
+        bw.push_bytes(&vec![0x33u8; num_pieces * 20]);
+        bw.end();
+
+        let meta = Arc::new(TorrentMeta::from_info_bytes(Bytes::from(bw.finish()), None).unwrap());
+        let readahead = Arc::new(AtomicI64::new(4 << 20));
+        let st = TorrentStorage::open(base.clone(), meta.clone(), readahead.clone()).unwrap();
+
+        let tracker = TrackerClient::new(reqwest::Client::new(), true)
+            .await
+            .unwrap();
+        let transport = TransportManager::start(
+            TransportConfig {
+                listen_port: 0,
+                bind_v4_only: true,
+                enable_utp: false,
+                allow_private: true,
+                ..Default::default()
+            },
+            *b"-BL0001-OPTTEST00001",
+        )
+        .await
+        .unwrap();
+        let deps = Arc::new(TorrentDeps {
+            dht: None,
+            tracker,
+            transport,
+            readahead: readahead.clone(),
+            allow_private: true,
+        });
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_inb_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (shut_tx, shutdown_rx) = watch::channel(false);
+        let shared = Arc::new(TorrentShared {
+            info_hash: meta.info_hash,
+            save_dir: base.clone(),
+            readahead,
+            meta_slot: RwLock::new(Some(meta.clone())),
+            meta_notify: Notify::new(),
+            storage: RwLock::new(Some(st)),
+            stats: RwLock::new(TorrentStats::default()),
+            cursor_piece: AtomicUsize::new(0),
+            wait_pieces: Mutex::new(HashMap::new()),
+            active_readers: AtomicUsize::new(0),
+            work_notify: Notify::new(),
+            shutdown_tx: shut_tx,
+        });
+        let mut actor = TorrentActor::new(
+            shared.clone(),
+            deps,
+            cmd_tx,
+            cmd_rx,
+            inbound_rx,
+            shutdown_rx,
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+
+        let (wtx_fast, mut wrx_fast) = mpsc::unbounded_channel();
+        let (wtx_slow, mut wrx_slow) = mpsc::unbounded_channel();
+        actor.register_connected_peer(1, "127.0.0.1:43001".parse().unwrap(), false, wtx_fast);
+        actor.register_connected_peer(2, "127.0.0.1:43002".parse().unwrap(), false, wtx_slow);
+        while wrx_fast.try_recv().is_ok() {}
+        while wrx_slow.try_recv().is_ok() {}
+
+        // 1. Idle fast seeder keeps its EWMA intact across ticks (never decays to 0 or gets evicted).
+        {
+            let p1 = actor.peers.get_mut(&1).unwrap();
+            p1.peer_choking = false;
+            p1.peer_bitfield.fill(true);
+            p1.have_count = num_pieces;
+            p1.is_seeder = true;
+            p1.ewma_bps = 10 * 1024 * 1024;
+            p1.total_bytes_received = 1024 * 1024;
+            p1.srtt_ms = 20;
+            p1.connected_at = Instant::now() - Duration::from_secs(30);
+        }
+        {
+            let p2 = actor.peers.get_mut(&2).unwrap();
+            p2.peer_choking = false;
+            p2.peer_bitfield.fill(true);
+            p2.have_count = num_pieces;
+            p2.is_seeder = true;
+            p2.ewma_bps = 10 * 1024 * 1024;
+            p2.total_bytes_received = 1024 * 1024;
+            p2.srtt_ms = 250;
+            p2.connected_at = Instant::now() - Duration::from_secs(30);
+        }
+
+        // Run on_tick with empty in_flight on peer 1 -> ewma_bps must stay 10 MB/s.
+        actor.paused = true; // check direct preservation via unpaused with full have
+        actor.paused = false;
+        // Mark all pieces as not needed by clearing selected_files? Better: test RTT-aware ECT first!
+        actor.schedule_pieces();
+        let mut p1_reqs = 0usize;
+        while let Ok(m) = wrx_fast.try_recv() {
+            if matches!(m, WireMsg::Request { index: 0, .. }) {
+                p1_reqs += 1;
+            }
+        }
+        let mut p2_reqs = 0usize;
+        while let Ok(m) = wrx_slow.try_recv() {
+            if matches!(m, WireMsg::Request { index: 0, .. }) {
+                p2_reqs += 1;
+            }
+        }
+        // Lower-RTT peer 1 (20ms vs 250ms) should win piece 0 requests!
+        assert!(p1_reqs > p2_reqs, "expected low-RTT peer to win piece 0, got p1={p1_reqs} p2={p2_reqs}");
+
+        // 2. Timed-out chunk must send WireMsg::Cancel and set last_timeout.
+        let stale = Instant::now() - Duration::from_secs(5);
+        actor.peers.get_mut(&2).unwrap().in_flight.clear();
+        actor.peers.get_mut(&2).unwrap().in_flight.insert((0, 0), stale);
+        actor.peers.get_mut(&1).unwrap().in_flight.clear();
+        let prev_ewma_p1 = actor.peers[&1].ewma_bps;
+        actor.on_tick();
+
+        // Peer 1 had empty in_flight -> EWMA preserved!
+        assert_eq!(actor.peers[&1].ewma_bps, prev_ewma_p1);
+        // Peer 2 had timed-out chunk (0, 0) -> WireMsg::Cancel emitted!
+        let mut got_cancel = false;
+        while let Ok(m) = wrx_slow.try_recv() {
+            if matches!(m, WireMsg::Cancel { index: 0, begin: 0, .. }) {
+                got_cancel = true;
+            }
+        }
+        assert!(got_cancel, "expected WireMsg::Cancel on timed-out request");
+        assert!(actor.peers[&2].last_timeout.is_some());
 
         let _ = std::fs::remove_dir_all(&base);
     }
