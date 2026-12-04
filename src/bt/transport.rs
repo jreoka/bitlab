@@ -469,7 +469,7 @@ impl TransportManager {
         info_hash: Id20,
     ) -> Result<(PeerStream, Handshake)> {
         let hs = Handshake::new(info_hash, self.inner.peer_id);
-        let timeout = self.inner.cfg.connect_timeout;
+        let timeout = self.inner.cfg.connect_timeout.min(Duration::from_millis(1000));
         let remote_hs = tokio::time::timeout(timeout, async {
             wire::write_handshake(&mut stream, &hs).await?;
             wire::read_handshake(&mut stream).await

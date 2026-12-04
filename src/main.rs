@@ -181,6 +181,7 @@ async fn main() {
     let listener = listener.tap_io(|stream| {
         let _ = stream.set_nodelay(true);
         let sock = socket2::SockRef::from(&*stream);
+        #[cfg(not(target_os = "linux"))]
         let _ = sock.set_send_buffer_size(1024 * 1024);
         let ka = socket2::TcpKeepalive::new()
             .with_time(Duration::from_secs(15))

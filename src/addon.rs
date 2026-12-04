@@ -373,24 +373,27 @@ pub async fn handle_stream(
 
 pub async fn handle_play(
     State(app): State<crate::server::App>,
+    method: axum::http::Method,
     headers: HeaderMap,
     Path((token, ih)): Path<(String, String)>,
     RawQuery(raw_q): RawQuery,
 ) -> Response {
-    handle_play_inner(app, headers, token, ih, raw_q).await
+    handle_play_inner(app, method, headers, token, ih, raw_q).await
 }
 
 pub async fn handle_play_file(
     State(app): State<crate::server::App>,
+    method: axum::http::Method,
     headers: HeaderMap,
     Path((token, ih, _fname)): Path<(String, String, String)>,
     RawQuery(raw_q): RawQuery,
 ) -> Response {
-    handle_play_inner(app, headers, token, ih, raw_q).await
+    handle_play_inner(app, method, headers, token, ih, raw_q).await
 }
 
 async fn handle_play_inner(
     app: crate::server::App,
+    method: axum::http::Method,
     headers: HeaderMap,
     token: String,
     ih_raw: String,
@@ -509,6 +512,27 @@ async fn handle_play_inner(
     let disp_name = sanitize_filename(fname);
     if !ct.starts_with("video/") {
         ct = "video/mp4".to_string();
+    }
+
+    // Fast-path HEAD probes: return exact headers without spawning a throwaway reader/stream.
+    if method == axum::http::Method::HEAD {
+        let mut builder = Response::builder()
+            .header("content-type", ct)
+            .header("content-disposition", format!("inline; filename=\"{disp_name}\""))
+            .header("accept-ranges", "bytes")
+            .header("cache-control", "no-store")
+            .header("x-bitlab-file", idx.to_string());
+        if status == 206 {
+            builder = builder
+                .status(206)
+                .header("content-range", format!("bytes {start}-{end}/{file_len}"))
+                .header("content-length", content_len.to_string());
+        } else {
+            builder = builder
+                .status(200)
+                .header("content-length", file_len.max(0).to_string());
+        }
+        return builder.body(axum::body::Body::empty()).unwrap();
     }
 
     // readers accounting

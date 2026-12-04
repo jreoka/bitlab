@@ -42,6 +42,8 @@ const INITIAL_PROBE_QUEUE: usize = 12;
 const MIN_MEASURED_QUEUE: usize = 4;
 const MAX_QUEUE_TARGET: usize = 512;
 const FAST_TICK_INTERVAL: Duration = Duration::from_millis(100);
+const URGENT_HEDGE_TICK_INTERVAL: Duration = Duration::from_millis(25);
+const PEER_RAMP_GRACE: Duration = Duration::from_secs(2);
 const UNPROVEN_PEER_PRIOR_BPS: u64 = 256 * 1024;
 const MAX_UPLOAD_SLOTS: usize = 4;
 const MAX_PEER_QUEUE: usize = 2048;
@@ -93,6 +95,7 @@ enum PeerEvent {
         addr: SocketAddr,
         supports_fast: bool,
         write_tx: mpsc::UnboundedSender<WireMsg>,
+        sent_bitfield: bool,
     },
     ConnectFailed {
         addr: SocketAddr,
@@ -525,6 +528,8 @@ struct PeerConn {
     suggested: Vec<u32>,
     in_flight: HashMap<(u32, u32), Instant>,
     target_queue: usize,
+    probe_floor: usize,
+    first_chunk_at: Option<Instant>,
     peer_reqq: usize,
     bytes_this_tick: u64,
     total_bytes_received: u64,
@@ -748,8 +753,13 @@ impl TorrentActor {
 
         let mut tick = tokio::time::interval(FAST_TICK_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut hedge_tick = tokio::time::interval(URGENT_HEDGE_TICK_INTERVAL);
+        hedge_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
+            let need_fast_hedge = !self.paused
+                && (self.meta_asm.is_some()
+                    || !self.shared.wait_pieces.lock().unwrap().is_empty());
             tokio::select! {
                 _ = self.shutdown_rx.changed() => {
                     if *self.shutdown_rx.borrow() {
@@ -796,6 +806,9 @@ impl TorrentActor {
                     }
                     self.refresh_stats();
                     self.schedule_pieces();
+                }
+                _ = hedge_tick.tick(), if need_fast_hedge => {
+                    self.schedule_all();
                 }
                 _ = tick.tick() => {
                     self.on_tick();
@@ -988,6 +1001,15 @@ impl TorrentActor {
                 .unwrap()
                 .as_ref()
                 .map(|m| m.info_bytes.len());
+            let initial_fast_bf = self.shared.storage.read().unwrap().as_ref().and_then(|st| {
+                if st.is_complete() {
+                    Some(WireMsg::HaveAll)
+                } else if st.have_count() == 0 {
+                    Some(WireMsg::HaveNone)
+                } else {
+                    None
+                }
+            });
             let mut shut = self.shutdown_rx.clone();
 
             tokio::spawn(async move {
@@ -1003,11 +1025,14 @@ impl TorrentActor {
                             stream.transport_name()
                         );
                         let supports_fast = hs.supports_fast();
+                        let init_bf = if supports_fast { initial_fast_bf } else { None };
+                        let sent_bitfield = init_bf.is_some();
                         let write_tx = spawn_peer_io(
                             conn_id,
                             stream,
                             hs,
                             meta_len,
+                            init_bf,
                             evt_tx.clone(),
                             shut,
                         );
@@ -1016,6 +1041,7 @@ impl TorrentActor {
                             addr,
                             supports_fast,
                             write_tx,
+                            sent_bitfield,
                         });
                     }
                     Err(_) => {
@@ -1044,10 +1070,11 @@ impl TorrentActor {
             inbound.stream,
             inbound.handshake,
             meta_len,
+            None,
             self.peer_evt_tx.clone(),
             self.shutdown_rx.clone(),
         );
-        self.register_connected_peer(conn_id, inbound.addr, supports_fast, write_tx);
+        self.register_connected_peer(conn_id, inbound.addr, supports_fast, write_tx, false);
     }
 
     fn register_connected_peer(
@@ -1056,6 +1083,7 @@ impl TorrentActor {
         addr: SocketAddr,
         supports_fast: bool,
         write_tx: mpsc::UnboundedSender<WireMsg>,
+        sent_bitfield: bool,
     ) {
         let num_pieces = self
             .shared
@@ -1084,6 +1112,8 @@ impl TorrentActor {
             suggested: Vec::new(),
             in_flight: HashMap::new(),
             target_queue: INITIAL_PROBE_QUEUE,
+            probe_floor: INITIAL_PROBE_QUEUE,
+            first_chunk_at: None,
             peer_reqq: MAX_QUEUE_TARGET,
             bytes_this_tick: 0,
             total_bytes_received: 0,
@@ -1098,7 +1128,7 @@ impl TorrentActor {
             ut_metadata_id: None,
             ext_handshake_received: false,
             meta_in_flight: HashMap::new(),
-            sent_bitfield: false,
+            sent_bitfield,
         };
         if let Some(st) = self.shared.storage.read().unwrap().as_ref() {
             send_our_bitfield(&mut peer, st);
@@ -1156,6 +1186,7 @@ impl TorrentActor {
                 addr,
                 supports_fast,
                 write_tx,
+                sent_bitfield,
             } => {
                 self.connect_in_flight.remove(&addr);
                 if self.paused {
@@ -1164,7 +1195,7 @@ impl TorrentActor {
                 if self.peers.len() >= MAX_ACTIVE_PEERS && !self.evict_stale_peer_for_slot() {
                     return false;
                 }
-                self.register_connected_peer(conn_id, addr, supports_fast, write_tx);
+                self.register_connected_peer(conn_id, addr, supports_fast, write_tx, sent_bitfield);
                 true
             }
             PeerEvent::ConnectFailed { addr } => {
@@ -1535,9 +1566,11 @@ impl TorrentActor {
         *self.shared.meta_slot.write().unwrap() = Some(meta.clone());
         self.meta_asm = None;
 
+        let mut newly_added_trackers = Vec::new();
         for t in &meta.trackers {
-            if !self.trackers.contains(t) {
+            if !t.is_empty() && !self.trackers.contains(t) {
                 self.trackers.push(t.clone());
+                newly_added_trackers.push(t.clone());
             }
         }
 
@@ -1564,6 +1597,9 @@ impl TorrentActor {
             send_our_bitfield(peer, &st);
         }
 
+        if !newly_added_trackers.is_empty() && !self.paused && self.discovery_started {
+            self.announce_tracker_urls(newly_added_trackers, TrackerEvent::Started);
+        }
         self.shared.meta_notify.notify_waiters();
         self.refresh_stats();
         self.schedule_all();
@@ -1610,15 +1646,18 @@ impl TorrentActor {
             // Bootstrap throughput & pipeline queue immediately on a new peer's first delivered chunk
             // without starving high-RTT seedboxes.
             if p.ewma_bps == 0 {
+                let now = Instant::now();
                 let elapsed_ms = sent_at
-                    .map(|t| t.elapsed().as_millis().max(5) as u64)
+                    .map(|t| now.duration_since(t).as_millis().max(5) as u64)
                     .unwrap_or(50);
                 let est_bps = (got_len.saturating_mul(1000) / elapsed_ms)
                     .clamp(UNPROVEN_PEER_PRIOR_BPS, 50 * 1024 * 1024);
                 p.ewma_bps = est_bps;
+                p.first_chunk_at = Some(now);
                 let adaptive = (((est_bps as f64) * 0.8) / (CHUNK_SIZE as f64)).round() as usize;
                 let fast_boost = if elapsed_ms <= 250 { 32 } else { 20 };
                 let desired = adaptive.max(fast_boost).min(p.peer_reqq);
+                p.probe_floor = desired;
                 p.target_queue = p.target_queue.max(desired);
             }
         }
@@ -1946,11 +1985,22 @@ impl TorrentActor {
                 next_tier.insert(next_p);
             }
         }
+        // Keep EOF tail pieces (MP4 moov / MKV Cues) in next_tier so they download and hedge
+        // alongside startup pieces instead of being starved behind Future readahead.
+        for &t in &selection.tails {
+            if !urgent.contains(&t) {
+                next_tier.insert(t);
+            }
+        }
         let mut protected = urgent.clone();
         protected.extend(next_tier.iter().copied());
 
+        // If urgent pieces need request slots and fast peers are saturated with Future readahead,
+        // preempt a bounded batch of low-priority Future chunks so seeks and EOF probes don't HOL-block.
+        self.preempt_future_for_urgent(&meta, &priority, &urgent, &protected);
+
         // Tiered scheduling: complete & hedge active waited/cursor pieces FIRST so a slow peer
-        // never blocks playback while faster peers fetch cursor+1..2 or future readahead.
+        // never blocks playback while faster peers fetch cursor+1..2, EOF tails, or future readahead.
         for scope in [
             DispatchScope::Set { set: &urgent, hedge: false, urgent: true },
             DispatchScope::Set { set: &urgent, hedge: true, urgent: true },
@@ -1958,17 +2008,131 @@ impl TorrentActor {
             DispatchScope::Set { set: &next_tier, hedge: true, urgent: false },
             DispatchScope::Future,
         ] {
-            if !self.has_eligible_peer_headroom() {
+            if !self.has_eligible_peer_headroom(matches!(scope, DispatchScope::Future)) {
                 break;
             }
             self.dispatch_requests(&meta, &priority, &protected, scope);
         }
     }
 
-    fn has_eligible_peer_headroom(&self) -> bool {
-        self.peers
+    fn peer_queue_limit(&self, p: &PeerConn, is_future: bool) -> usize {
+        if is_future && self.shared.active_readers.load(Ordering::Relaxed) > 0 && p.target_queue >= 8 {
+            (p.target_queue * 4 / 5).max(p.target_queue.saturating_sub(8))
+        } else {
+            p.target_queue
+        }
+    }
+
+    fn has_eligible_peer_headroom(&self, is_future: bool) -> bool {
+        self.peers.values().any(|p| {
+            p.in_flight.len() < self.peer_queue_limit(p, is_future)
+                && (!p.peer_choking || !p.allowed_fast.is_empty())
+        })
+    }
+
+    fn preempt_future_for_urgent(
+        &mut self,
+        meta: &TorrentMeta,
+        priority: &[usize],
+        urgent: &HashSet<usize>,
+        protected: &HashSet<usize>,
+    ) {
+        let mut needed_urgent_chunks = 0usize;
+        let mut urgent_pieces = Vec::new();
+        for &p_idx in priority {
+            if !urgent.contains(&p_idx) {
+                continue;
+            }
+            let missing = if let Some(pb) = self.active_pieces.get(&p_idx) {
+                if pb.verifying || pb.all_received() {
+                    0
+                } else {
+                    pb.chunks
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, c)| c.is_none() && pb.chunk_inflight[*i].is_empty())
+                        .count()
+                }
+            } else {
+                meta.num_chunks(p_idx)
+            };
+            if missing > 0 {
+                needed_urgent_chunks = needed_urgent_chunks.saturating_add(missing);
+                urgent_pieces.push(p_idx);
+            }
+        }
+        if needed_urgent_chunks == 0 {
+            return;
+        }
+
+        // Only preempt if existing free headroom across eligible peers cannot cover urgent chunks.
+        let free_headroom: usize = self
+            .peers
             .values()
-            .any(|p| p.in_flight.len() < p.target_queue && (!p.peer_choking || !p.allowed_fast.is_empty()))
+            .filter(|p| {
+                urgent_pieces.iter().any(|&up| {
+                    p.peer_bitfield.get(up).copied().unwrap_or(false)
+                        && (!p.peer_choking || p.allowed_fast.contains(&(up as u32)))
+                })
+            })
+            .map(|p| p.target_queue.saturating_sub(p.in_flight.len()))
+            .sum();
+        if free_headroom >= needed_urgent_chunks {
+            return;
+        }
+
+        let mut to_reclaim = (needed_urgent_chunks - free_headroom).min(64);
+        let mut peer_ids: Vec<u64> = self
+            .peers
+            .values()
+            .filter(|p| {
+                p.in_flight.len() >= p.target_queue
+                    && urgent_pieces.iter().any(|&up| {
+                        p.peer_bitfield.get(up).copied().unwrap_or(false)
+                            && (!p.peer_choking || p.allowed_fast.contains(&(up as u32)))
+                    })
+            })
+            .map(|p| p.conn_id)
+            .collect();
+        peer_ids.sort_unstable_by_key(|cid| std::cmp::Reverse(self.peers[cid].ewma_bps));
+
+        for cid in peer_ids {
+            if to_reclaim == 0 {
+                break;
+            }
+            let Some(peer) = self.peers.get_mut(&cid) else {
+                continue;
+            };
+            let mut cancel_list: Vec<(u32, u32, Instant)> = peer
+                .in_flight
+                .iter()
+                .filter(|((piece, _), _)| !protected.contains(&(*piece as usize)))
+                .map(|(&(piece, begin), &sent)| (piece, begin, sent))
+                .collect();
+            if cancel_list.is_empty() {
+                continue;
+            }
+            // Cancel the most recently sent Future requests first (least likely already on the wire back).
+            cancel_list.sort_unstable_by_key(|&(_, _, sent)| std::cmp::Reverse(sent));
+            let take = cancel_list.len().min(to_reclaim).min(16);
+            for (piece, begin, _) in cancel_list.into_iter().take(take) {
+                let cidx = (begin / CHUNK_SIZE) as usize;
+                let length = meta.chunk_len(piece as usize, cidx);
+                if peer.in_flight.remove(&(piece, begin)).is_some() {
+                    let _ = peer.write_tx.send(WireMsg::Cancel {
+                        index: piece,
+                        begin,
+                        length,
+                    });
+                    if let Some(pb) = self.active_pieces.get_mut(&(piece as usize)) {
+                        if let Some(list) = pb.chunk_inflight.get_mut(cidx) {
+                            list.retain(|(id, _)| *id != cid);
+                        }
+                    }
+                    to_reclaim = to_reclaim.saturating_sub(1);
+                }
+            }
+        }
     }
 
     fn dispatch_requests(
@@ -1979,9 +2143,9 @@ impl TorrentActor {
         scope: DispatchScope<'_>,
     ) {
         let now = Instant::now();
-        let (hedge_pass, is_urgent) = match scope {
-            DispatchScope::Set { hedge, urgent, .. } => (hedge, urgent),
-            DispatchScope::Future => (false, false),
+        let (hedge_pass, is_urgent, is_future) = match scope {
+            DispatchScope::Set { hedge, urgent, .. } => (hedge, urgent, false),
+            DispatchScope::Future => (false, false, true),
         };
 
         for &p_idx in priority {
@@ -1992,7 +2156,7 @@ impl TorrentActor {
             if !in_scope {
                 continue;
             }
-            if !self.has_eligible_peer_headroom() {
+            if !self.has_eligible_peer_headroom(is_future) {
                 break;
             }
             if !self.ensure_active_piece_slot(meta, p_idx, priority, protected) {
@@ -2046,7 +2210,7 @@ impl TorrentActor {
                     .values()
                     .filter(|p| {
                         !inf_list.iter().any(|(cid, _)| *cid == p.conn_id)
-                            && p.in_flight.len() < p.target_queue
+                            && p.in_flight.len() < self.peer_queue_limit(p, is_future)
                             && p.peer_bitfield.get(p_idx).copied().unwrap_or(false)
                             && (!p.peer_choking || p.allowed_fast.contains(&(p_idx as u32)))
                     })
@@ -2218,12 +2382,22 @@ impl TorrentActor {
             if peer.ewma_bps == 0 {
                 peer.target_queue = INITIAL_PROBE_QUEUE.min(peer.peer_reqq);
             } else {
-                // Use windowed min-RTT and cap BDP horizon to 0.25-0.50s to prevent
-                // queue-bloat feedback loops and seek head-of-line blocking.
-                let bdp_secs = (((net_rtt_ms.max(50) as f64) * 2.0) / 1000.0).clamp(0.25, 0.50);
+                // Use windowed min-RTT with a 0.25-0.75s BDP horizon, and hold the initial
+                // fast_boost floor for PEER_RAMP_GRACE unless the peer times out so newly
+                // proven fast peers aren't crushed back down to 4 chunks on the first tick.
+                let bdp_secs = (((net_rtt_ms.max(50) as f64) * 2.0) / 1000.0).clamp(0.25, 0.75);
                 let adaptive =
                     (((peer.ewma_bps as f64) * bdp_secs) / (CHUNK_SIZE as f64)).round() as usize;
-                let min_q = MIN_MEASURED_QUEUE.min(peer.peer_reqq);
+                let in_ramp = peer.last_timeout.is_none()
+                    && peer
+                        .first_chunk_at
+                        .is_some_and(|t| now.duration_since(t) < PEER_RAMP_GRACE);
+                let floor = if in_ramp {
+                    peer.probe_floor.max(MIN_MEASURED_QUEUE)
+                } else {
+                    MIN_MEASURED_QUEUE
+                };
+                let min_q = floor.min(peer.peer_reqq);
                 peer.target_queue = adaptive.clamp(min_q, peer.peer_reqq);
             }
 
@@ -2288,6 +2462,7 @@ impl TorrentActor {
                     });
                 }
                 p.last_timeout = Some(now);
+                p.probe_floor = MIN_MEASURED_QUEUE;
                 p.target_queue = (p.target_queue / 2).max(MIN_MEASURED_QUEUE.min(p.peer_reqq));
             }
             if let Some(pb) = self.active_pieces.get_mut(&(piece as usize)) {
@@ -2470,6 +2645,7 @@ fn spawn_peer_io(
     stream: PeerStream,
     remote_hs: Handshake,
     meta_size: Option<usize>,
+    initial_bitfield: Option<WireMsg>,
     evt_tx: mpsc::UnboundedSender<PeerEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> mpsc::UnboundedSender<WireMsg> {
@@ -2478,6 +2654,9 @@ fn spawn_peer_io(
 
     if remote_hs.supports_ext() {
         let _ = write_tx.send(wire::build_ext_handshake(meta_size));
+    }
+    if let Some(bf) = initial_bitfield {
+        let _ = write_tx.send(bf);
     }
 
     let evt_tx_r = evt_tx.clone();
@@ -2878,8 +3057,8 @@ mod tests {
 
         let (wtx1, mut wrx1) = mpsc::unbounded_channel();
         let (wtx2, mut wrx2) = mpsc::unbounded_channel();
-        actor.register_connected_peer(1, "127.0.0.1:41001".parse().unwrap(), false, wtx1);
-        actor.register_connected_peer(2, "127.0.0.1:41002".parse().unwrap(), false, wtx2);
+        actor.register_connected_peer(1, "127.0.0.1:41001".parse().unwrap(), false, wtx1, false);
+        actor.register_connected_peer(2, "127.0.0.1:41002".parse().unwrap(), false, wtx2, false);
         while wrx1.try_recv().is_ok() {}
         while wrx2.try_recv().is_ok() {}
 
@@ -3034,8 +3213,8 @@ mod tests {
         // Verify unproven peer starts with INITIAL_PROBE_QUEUE (12), not 64.
         let (wtx1, mut wrx1) = mpsc::unbounded_channel();
         let (wtx2, mut wrx2) = mpsc::unbounded_channel();
-        actor.register_connected_peer(1, "127.0.0.1:42001".parse().unwrap(), false, wtx1);
-        actor.register_connected_peer(2, "127.0.0.1:42002".parse().unwrap(), false, wtx2);
+        actor.register_connected_peer(1, "127.0.0.1:42001".parse().unwrap(), false, wtx1, false);
+        actor.register_connected_peer(2, "127.0.0.1:42002".parse().unwrap(), false, wtx2, false);
         assert_eq!(actor.peers[&1].target_queue, INITIAL_PROBE_QUEUE);
         while wrx1.try_recv().is_ok() {}
         while wrx2.try_recv().is_ok() {}
@@ -3166,8 +3345,8 @@ mod tests {
 
         let (wtx_fast, mut wrx_fast) = mpsc::unbounded_channel();
         let (wtx_slow, mut wrx_slow) = mpsc::unbounded_channel();
-        actor.register_connected_peer(1, "127.0.0.1:43001".parse().unwrap(), false, wtx_fast);
-        actor.register_connected_peer(2, "127.0.0.1:43002".parse().unwrap(), false, wtx_slow);
+        actor.register_connected_peer(1, "127.0.0.1:43001".parse().unwrap(), false, wtx_fast, false);
+        actor.register_connected_peer(2, "127.0.0.1:43002".parse().unwrap(), false, wtx_slow, false);
         while wrx_fast.try_recv().is_ok() {}
         while wrx_slow.try_recv().is_ok() {}
 
@@ -3324,7 +3503,7 @@ mod tests {
         // 1. Pre-metadata HaveAll immediately sends Interested so unchoke overlaps metadata fetch.
         let addr1: SocketAddr = "127.0.0.1:44001".parse().unwrap();
         let (wtx1, mut wrx1) = mpsc::unbounded_channel();
-        actor.register_connected_peer(1, addr1, true, wtx1);
+        actor.register_connected_peer(1, addr1, true, wtx1, false);
         actor.handle_wire_msg(1, WireMsg::HaveAll);
         assert!(actor.peers[&1].am_interested);
         let mut saw_interested = false;
@@ -3364,13 +3543,159 @@ mod tests {
         actor.paused = false;
         let bad_addr: SocketAddr = "127.0.0.1:44002".parse().unwrap();
         let (wtx2, _wrx2) = mpsc::unbounded_channel();
-        actor.register_connected_peer(2, bad_addr, false, wtx2);
+        actor.register_connected_peer(2, bad_addr, false, wtx2, false);
         let mut pb = PieceBuf::new(&meta, 0);
         pb.contributors.insert(2);
         actor.active_pieces.insert(0, pb);
         actor.handle_verified_piece_inner(0, Err(anyhow::anyhow!("sha1 mismatch")));
         assert!(!actor.peers.contains_key(&2));
         assert!(actor.peer_backoff.get(&bad_addr).is_some_and(|&t| t > Instant::now()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[tokio::test]
+    async fn test_ramp_floor_tail_next_tier_and_urgent_preemption() {
+        let base =
+            std::env::temp_dir().join(format!("bitlab_ramp_test_{}", rand::random::<u32>()));
+        let _ = std::fs::create_dir_all(&base);
+
+        let piece_len = 32 * 1024usize;
+        let num_pieces = 24usize;
+        let mut bw = BWriter::with_capacity(1024);
+        bw.start_dict();
+        bw.push_str("length");
+        bw.push_int((piece_len * num_pieces) as i64);
+        bw.push_str("name");
+        bw.push_str("ramp.mkv");
+        bw.push_str("piece length");
+        bw.push_int(piece_len as i64);
+        bw.push_str("pieces");
+        bw.push_bytes(&vec![0x44u8; num_pieces * 20]);
+        bw.end();
+
+        let meta = Arc::new(TorrentMeta::from_info_bytes(Bytes::from(bw.finish()), None).unwrap());
+        let readahead = Arc::new(AtomicI64::new(4 << 20));
+        let st = TorrentStorage::open(base.clone(), meta.clone(), readahead.clone()).unwrap();
+
+        let tracker = TrackerClient::new(reqwest::Client::new(), true)
+            .await
+            .unwrap();
+        let transport = TransportManager::start(
+            TransportConfig {
+                listen_port: 0,
+                bind_v4_only: true,
+                enable_utp: false,
+                allow_private: true,
+                ..Default::default()
+            },
+            *b"-BL0001-RAMPTEST0001",
+        )
+        .await
+        .unwrap();
+        let deps = Arc::new(TorrentDeps {
+            dht: None,
+            tracker,
+            transport,
+            readahead: readahead.clone(),
+            allow_private: true,
+        });
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_inb_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (shut_tx, shutdown_rx) = watch::channel(false);
+        let shared = Arc::new(TorrentShared {
+            info_hash: meta.info_hash,
+            save_dir: base.clone(),
+            readahead,
+            meta_slot: RwLock::new(Some(meta.clone())),
+            meta_notify: Notify::new(),
+            storage: RwLock::new(Some(st)),
+            stats: RwLock::new(TorrentStats::default()),
+            cursor_piece: AtomicUsize::new(0),
+            wait_pieces: Mutex::new(HashMap::new()),
+            active_readers: AtomicUsize::new(1),
+            work_notify: Notify::new(),
+            shutdown_tx: shut_tx,
+        });
+        let mut actor = TorrentActor::new(
+            shared.clone(),
+            deps,
+            cmd_tx,
+            cmd_rx,
+            inbound_rx,
+            shutdown_rx,
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+
+        let (wtx1, mut wrx1) = mpsc::unbounded_channel();
+        let (wtx2, mut wrx2) = mpsc::unbounded_channel();
+        actor.register_connected_peer(1, "127.0.0.1:44001".parse().unwrap(), false, wtx1, false);
+        actor.register_connected_peer(2, "127.0.0.1:44002".parse().unwrap(), false, wtx2, false);
+        while wrx1.try_recv().is_ok() {}
+        while wrx2.try_recv().is_ok() {}
+
+        for cid in [1u64, 2] {
+            let p = actor.peers.get_mut(&cid).unwrap();
+            p.peer_choking = false;
+            p.peer_bitfield.fill(true);
+            p.have_count = num_pieces;
+            p.is_seeder = true;
+        }
+
+        // 1. First chunk from a fast peer boosts target_queue to 32 and on_tick preserves it during PEER_RAMP_GRACE.
+        {
+            let p1 = actor.peers.get_mut(&1).unwrap();
+            p1.in_flight.insert((0, 0), Instant::now() - Duration::from_millis(80));
+            actor.active_pieces.insert(0, PieceBuf::new(&meta, 0));
+        }
+        actor.handle_piece_chunk(1, 0, 0, Bytes::from(vec![0xAAu8; 16_384]));
+        assert!(actor.peers[&1].target_queue >= 32);
+        actor.on_tick();
+        assert!(
+            actor.peers[&1].target_queue >= 32,
+            "on_tick should not crush fast_boost during ramp grace, got {}",
+            actor.peers[&1].target_queue
+        );
+
+        // 2. When peer 1 is completely full of Future requests (pieces 16..20) and a seek waits on piece 5,
+        //    preempt_future_for_urgent cancels Future chunks and immediately dispatches piece 5.
+        {
+            actor.active_pieces.clear();
+            let now = Instant::now();
+            let p1 = actor.peers.get_mut(&1).unwrap();
+            p1.in_flight.clear();
+            p1.target_queue = 4;
+            p1.ewma_bps = 10 * 1024 * 1024;
+            for p_idx in 16..20usize {
+                let mut pb = PieceBuf::new(&meta, p_idx);
+                pb.chunk_inflight[0].push((1, now));
+                actor.active_pieces.insert(p_idx, pb);
+                p1.in_flight.insert((p_idx as u32, 0), now);
+            }
+            // Keep peer 2 choked so peer 1 is the only eligible peer.
+            actor.peers.get_mut(&2).unwrap().peer_choking = true;
+        }
+        while wrx1.try_recv().is_ok() {}
+        let _seek_wait = WaitPieceGuard::new(shared.clone(), 5);
+        shared.cursor_piece.store(5, Ordering::Relaxed);
+        actor.schedule_pieces();
+
+        let mut cancelled_future = false;
+        let mut requested_urgent = false;
+        while let Ok(m) = wrx1.try_recv() {
+            match m {
+                WireMsg::Cancel { index, .. } if index >= 16 && index < 20 => {
+                    cancelled_future = true;
+                }
+                WireMsg::Request { index: 5, .. } => {
+                    requested_urgent = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(cancelled_future, "expected Future chunk cancellation for urgent seek");
+        assert!(requested_urgent, "expected urgent seek piece 5 to be requested immediately");
 
         let _ = std::fs::remove_dir_all(&base);
     }
