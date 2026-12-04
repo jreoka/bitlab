@@ -445,7 +445,7 @@ CREATE INDEX IF NOT EXISTS idx_watch_key_ih_ep ON watch_history(key_id, infohash
     }
 
     // sessions
-    pub fn create_session(&self, name: &str, ip: &str, ua: &str, ttl_secs: i64) -> anyhow::Result<SessionRecord> {
+    pub fn create_session(&self, name: &str, ip: &str, ua: &str) -> anyhow::Result<SessionRecord> {
         let now = now_unix();
         let sess = SessionRecord {
             id: crate::util::rand_hex(16),
@@ -454,45 +454,35 @@ CREATE INDEX IF NOT EXISTS idx_watch_key_ih_ep ON watch_history(key_id, infohash
             ua: ua.to_string(),
             created_at: now,
             last_seen_at: now,
-            expires_at: now + ttl_secs,
+            expires_at: 0,
         };
-        {
-            let c = self.conn.lock().unwrap();
-            c.execute(
-                "INSERT INTO sessions(id,name,ip,ua,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?,?,?)",
-                params![sess.id, sess.name, sess.ip, sess.ua, sess.created_at, sess.last_seen_at, sess.expires_at],
-            )?;
-            let _ = c.execute("DELETE FROM sessions WHERE expires_at<?", params![now]);
-        }
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO sessions(id,name,ip,ua,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?,?,?)",
+            params![sess.id, sess.name, sess.ip, sess.ua, sess.created_at, sess.last_seen_at, sess.expires_at],
+        )?;
         Ok(sess)
     }
 
     pub fn get_session(&self, id: &str) -> Option<SessionRecord> {
-        let row: rusqlite::Result<SessionRecord> = self.conn.lock().unwrap().query_row(
-            "SELECT id,name,ip,ua,created_at,last_seen_at,expires_at FROM sessions WHERE id=?",
-            params![id],
-            |r| {
-                Ok(SessionRecord {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    ip: r.get(2)?,
-                    ua: r.get(3)?,
-                    created_at: r.get(4)?,
-                    last_seen_at: r.get(5)?,
-                    expires_at: r.get(6)?,
-                })
-            },
-        );
-        match row {
-            Ok(s) => {
-                if s.expires_at < now_unix() {
-                    let _ = self.delete_session(&s.id);
-                    return None;
-                }
-                Some(s)
-            }
-            Err(_) => None,
-        }
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id,name,ip,ua,created_at,last_seen_at,expires_at FROM sessions WHERE id=?",
+                params![id],
+                |r| {
+                    Ok(SessionRecord {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        ip: r.get(2)?,
+                        ua: r.get(3)?,
+                        created_at: r.get(4)?,
+                        last_seen_at: r.get(5)?,
+                        expires_at: r.get(6)?,
+                    })
+                },
+            )
+            .ok()
     }
 
     pub fn touch_session(&self, id: &str) {
@@ -528,16 +518,6 @@ CREATE INDEX IF NOT EXISTS idx_watch_key_ih_ep ON watch_history(key_id, infohash
             out.push(r?);
         }
         Ok(out)
-    }
-
-    pub fn prune_sessions(&self, keep: usize) {
-        let c = self.conn.lock().unwrap();
-        let _ = c.execute("DELETE FROM sessions WHERE expires_at<?", params![now_unix()]);
-        let n: i64 = c.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0)).unwrap_or(0);
-        if n > keep as i64 {
-            let drop_n = n - keep as i64;
-            let _ = c.execute("DELETE FROM sessions WHERE id IN (SELECT id FROM sessions ORDER BY last_seen_at ASC LIMIT ?)", params![drop_n]);
-        }
     }
 
     // settings
@@ -1819,5 +1799,30 @@ mod tests {
 
         let gs = store.global_stats("all", 1, 25).unwrap();
         assert_eq!(gs.total_plays, 1);
+    }
+
+    #[test]
+    fn test_sessions_never_expire() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        for i in 0..60 {
+            let s = store.create_session(&format!("dev-{i}"), "127.0.0.1", "ua").unwrap();
+            assert_eq!(s.expires_at, 0);
+            assert!(store.get_session(&s.id).is_some());
+        }
+        assert_eq!(store.list_sessions().unwrap().len(), 60);
+
+        // Even a legacy row with a past expires_at is not expired by get_session
+        {
+            let c = store.conn.lock().unwrap();
+            c.execute(
+                "INSERT INTO sessions(id,name,ip,ua,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?,?,?)",
+                params!["legacy-id", "Legacy", "127.0.0.1", "ua", 100, 100, 1],
+            )
+            .unwrap();
+        }
+        assert!(store.get_session("legacy-id").is_some());
+
+        store.delete_session("legacy-id").unwrap();
+        assert!(store.get_session("legacy-id").is_none());
     }
 }

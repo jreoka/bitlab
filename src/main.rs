@@ -98,7 +98,7 @@ async fn main() {
 
     let app = server::App::new(cfg.clone(), store.clone(), eng.clone(), secret.as_bytes().to_vec());
 
-    // background: purge expired keys/meta + prune sessions
+    // background: purge expired keys/meta
     {
         let store = store.clone();
         tokio::spawn(async move {
@@ -110,7 +110,6 @@ async fn main() {
                     tracing::info!("purged {n} expired manifest key(s)");
                 }
                 let _ = store.delete_expired_meta();
-                store.prune_sessions(50);
             }
         });
     }

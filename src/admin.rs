@@ -241,14 +241,13 @@ pub async fn handle_login(
     }
     reset_auth_failure(&ip);
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let sess = match app.store.create_session(&crate::security::session_name(&ua), &ip, &ua, 7 * 24 * 3600) {
+    let sess = match app.store.create_session(&crate::security::session_name(&ua), &ip, &ua) {
         Ok(s) => s,
         Err(e) => {
             tracing::info!("create session failed: {e}");
             return crate::server::http_error(500, "store unavailable");
         }
     };
-    app.store.prune_sessions(50);
     let cookie = crate::security::issue_cookie_value(&app, &sess);
     tracing::info!("admin login from {ip} ({})", sess.name);
     let next = headers
@@ -260,7 +259,11 @@ pub async fn handle_login(
     let mut resp = crate::server::json_response(200, serde_json::json!({"ok": true, "session": sess.id, "next": next}));
     // set cookies: session + clear next
     let secure = is_https(&app, &headers);
-    let set1 = format!("bitlab_session={cookie}; Path=/; HttpOnly; SameSite=Lax; Expires={}{}", http_date(sess.expires_at), if secure { "; Secure" } else { "" });
+    let set1 = format!(
+        "bitlab_session={cookie}; Path=/; HttpOnly; SameSite=Lax; Expires={}{}",
+        http_date(sess.created_at + 10 * 365 * 24 * 3600),
+        if secure { "; Secure" } else { "" }
+    );
     resp.headers_mut().append("set-cookie", set1.parse().unwrap());
     resp.headers_mut().append("set-cookie", clear_cookie("bitlab_next", secure).parse().unwrap());
     resp
